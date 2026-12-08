@@ -1,5 +1,7 @@
 # Dango Music — Minecraft Bedrock 原生 3D 悬浮歌词
 
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+
 在 Minecraft 基岩版（LeviLauncher 的 `preload-native` 模组加载方式）里实现的 **3D 悬浮歌词 + 本地音乐播放器**，
 灵感来自 Dango Music。纯 C++ 原生实现，不依赖 OreUI，不修改游戏文件。
 
@@ -66,6 +68,13 @@ bash build.sh /path/to/ndk
 
 ## 致谢
 
+- 灵感来源：[DangoMusic](https://github.com/Sorihiko/DangoMusic)（Sorihiko，GPL-3.0，Java 版模组）。
+  本项目是**基岩版的独立 C++ 实现**，未使用其源代码。
 - [LeviLauncher](https://github.com/LeviMC/LeviLauncher) 的 preload-native 模组框架
 - [qrcodegen](https://github.com/nayuki/QR-Code-generator)（Project Nayuki，MIT）用于扫码登录
 - 网易云音乐 / 酷狗音乐 公开接口
+
+## 协议
+
+本项目采用 **GNU General Public License v3.0** 协议，详见 [LICENSE](LICENSE)。
+你可以自由使用、修改、再发布，但衍生作品必须同样以 GPL-3.0 开源。

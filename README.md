@@ -1,0 +1,71 @@
+# Dango Music — Minecraft Bedrock 原生 3D 悬浮歌词
+
+在 Minecraft 基岩版（LeviLauncher 的 `preload-native` 模组加载方式）里实现的 **3D 悬浮歌词 + 本地音乐播放器**，
+灵感来自 Dango Music。纯 C++ 原生实现，不依赖 OreUI，不修改游戏文件。
+
+## 功能
+
+- **3D 悬浮歌词**：歌词随视角悬浮在世界中（billboard），7 种样式、7 种主题，可调字号 / 间距 / 停留 / 位置（近 / 标准 / 远）/ 辉光
+- **同步**
+  - 整句可调提前量（0~1000ms，菜单内实时调整）
+  - 每首歌独立记住 ±0.1s 手动校准
+  - 逐字高亮：优先网易云 YRC，缺失时自动从酷狗获取 KRC 逐字数据
+  - 网易云没有歌词的歌曲：自动用酷狗补歌词文本 + 时间轴
+- **本地播放器**
+  - 支持 `mp3 / flac / m4a / ogg / wav / aac`，以及网易云加密格式 `ncm`（内置解密）
+  - `.lrc` 歌词、`.zip` 压缩包自动解压导入
+  - 列表分页、删除模式、重新扫描
+- **在线播放**：网易云搜索/播放（未登录模式），自动匹配歌词与翻译
+- **悬浮球菜单**：可拖动、点球开关菜单，触摸坐标自动校正
+- 自动读取 `data/music`、`data/lyrics.lrc` 等本地资源
+
+## 安装
+
+1. 手机安装 [LeviLauncher](https://github.com/LeviMC/LeviLauncher) 并导入 Minecraft 基岩版
+2. 下载 release 里的 `DangoProbe-x.y.z.levipack`
+3. LeviLauncher → 模组管理 → **安装本地模组** → 选择 levipack → 启用
+4. 启动游戏，进世界后点一下屏幕，左上角出现悬浮球
+
+> 游戏版本适配：地址表支持 `1.26.66.1`；其他版本会安全降级（播放器/菜单可用，3D 歌词不显示）。
+
+## 导入音乐
+
+系统不允许游戏读取手机公共音乐目录，请把歌曲放进模组自己的目录：
+
+```
+Android/media/org.levimc.launcher/minecraft/com.mojang.minecraftpe/mods/DangoProbe/data/music
+```
+
+游戏内「本地」页有 **📋 复制音乐文件夹路径** 按钮，粘贴到文件管理器即可打开该目录。
+放好后点「重新扫描」。
+
+支持的格式与说明见 `data/music/使用说明.txt`（安装包内置）。
+
+## 构建
+
+需要 Android NDK（r26+）、clang、链接 LeviLauncher 的 `libpreloader.so`：
+
+```bash
+bash build.sh /path/to/ndk
+```
+
+产物为 `libdangoprobe.so`，与 `manifest.json`、`icon.png`、`data/` 一起打包成 `.levipack`。
+
+## 已知限制
+
+- 逐字歌词只有部分歌曲有数据（网易云 / 酷狗都没有的歌只能按整行同步）
+- 游戏无媒体读取权限，无法直接扫描手机「音乐」文件夹
+- 部分系统（如 HONOR/Huawei）禁止第三方应用挂音频音效，EQ / 虚拟环绕不可用
+- 退出世界自动暂停：未能找到可靠触发信号，暂不支持
+- 游戏大版本更新后需要重新适配内部地址（相机构造函数 / vtable 偏移）
+
+## 免责声明
+
+本项目仅供学习交流，与 Mojang / Microsoft / 网易云音乐 / 酷狗音乐无关。
+歌词与音频数据的版权归各自权利人所有，请自行确保使用合法。`ncm` 解密仅用于播放用户自己合法获得的文件。
+
+## 致谢
+
+- [LeviLauncher](https://github.com/LeviMC/LeviLauncher) 的 preload-native 模组框架
+- [qrcodegen](https://github.com/nayuki/QR-Code-generator)（Project Nayuki，MIT）用于扫码登录
+- 网易云音乐 / 酷狗音乐 公开接口

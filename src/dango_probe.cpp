@@ -1,0 +1,6246 @@
+// DangoProbe v0.4.0 — 相机探针
+// 1) 注册 HUD 模块（已验证）
+// 2) hook LevelRendererCamera 构造函数（66.1: base+0xb7bc5f0），拿到实例
+// 3) 把实例内存快照写入 data/inst_N.bin，供离线找视图/投影矩阵
+#include <android/log.h>
+#include <jni.h>
+#include <dlfcn.h>
+#include <link.h>
+#include <elf.h>
+#include <atomic>
+#include <dirent.h>
+#include <chrono>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <cmath>
+#include <functional>
+#include <new>
+#include <zlib.h>
+#include <filesystem>
+#include <span>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <vector>
+#include <map>
+static const char *kDangoVer = "3.5";   // 统一版本号（横幅/关于页共用）
+#include <errno.h>
+
+#define TAG "DangoProbe"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+
+namespace pl::modmenu {
+struct HudSurfaceSize { float width, height; };
+struct DrawCommand {
+  int type; float x, y, w, h, x3, y3; uint32_t color; float size; char pad[4];
+  unsigned char text[24], fontId[24], imageId[24];
+};
+static_assert(sizeof(DrawCommand) == 112);
+struct ModuleInfo { unsigned char raw[272]; };
+static_assert(sizeof(ModuleInfo) == 272);
+struct ButtonInfo {
+  unsigned char buttonId[24];
+  unsigned char moduleId[24];
+  unsigned char displayName[24];
+  unsigned char modId[24];
+  unsigned char label[24];
+  int32_t androidKeyCode;
+  int32_t behavior;
+  uint8_t defaultVisible;
+  uint8_t pad0[3];
+  int32_t stylePreset;
+  uint32_t normalBgColor;
+  uint32_t activeBgColor;
+  uint32_t borderColor;
+  uint32_t textColor;
+  uint32_t activeTextColor;
+  float widthScale;
+  float heightScale;
+  int32_t iconFormat;
+  uint8_t hideLabelWhenIconPresent;
+  uint8_t pad1[7];
+  unsigned char iconData[24];
+  unsigned char activeIconData[24];
+  std::function<void(std::string_view, int, float)> onEvent;
+};
+static_assert(sizeof(ButtonInfo) == 272, "ButtonInfo must be 272 bytes");
+bool registerButton(const ButtonInfo &info);
+void unregisterButton(std::string_view id);
+
+bool registerFont(std::string_view fontId, std::span<const unsigned char> ttfData);
+bool registerModule(const ModuleInfo &info);
+bool setModuleEnabled(std::string_view moduleId, bool enabled);
+void submitDrawCommands(std::string_view id, std::span<const DrawCommand> cmds);
+HudSurfaceSize getHudSurfaceSize();
+}  // namespace pl::modmenu
+
+namespace pl::input {
+struct TouchEvent { int action; int pointerId; float x; float y; };
+void registerTouchCallback(std::function<bool(const TouchEvent &)> cb);
+}  // namespace pl::input
+
+namespace pl::memory {
+enum HookPriority : int { Highest = 0, High = 100, Normal = 200, Low = 300, Lowest = 400 };
+int hook(void *target, void *detour, void **original, HookPriority priority = Normal);
+}  // namespace pl::memory
+
+namespace {
+
+bool kugou_try_krc(const std::string &title, const std::string &artist);
+static std::string b64_decode(const std::string &in);
+
+std::string g_log_path, g_data_dir, g_module_id;
+bool g_explicit_data = false;
+std::atomic<bool> g_early_registered{false};
+std::atomic<bool> g_running{false};
+std::thread g_draw_thread;
+std::atomic<uintptr_t> g_lib_base{0};
+std::atomic<uintptr_t> g_inst{0};
+constexpr uintptr_t kTbiMask = 0x00FFFFFFFFFFFFFFULL;
+static uintptr_t untag(uintptr_t p) { return p & kTbiMask; }
+std::atomic<int> g_ctor_calls{0};
+std::atomic<int> g_snaps{0};
+
+// 多版本地址表（由离线 RTTI/vtable/形状匹配分析得出）
+struct VerAddrs {
+  uintptr_t ctor;      // LevelRendererCamera 构造函数
+  uintptr_t res;       // HybridResourceHandler::onResourceRequest
+  uintptr_t push;      // Router::_pushRoute
+  uintptr_t vt_listener;  // LevelRendererCameraListeners vtable（实际构造的类）
+  uintptr_t touch;     // onTouchEventNative（JNI 触摸桥）
+};
+static VerAddrs g_addrs{};
+
+static VerAddrs pick_addrs(const char *bid) {
+  if (std::strcmp(bid, "e96ddd68541814923c35460f8b99f27a66c51232") == 0) {
+    return {0xb7bc5f0, 0x9f841e0, 0x9f9164c, 0x13a56098, 0};  // 1.26.66.1
+  }
+  if (std::strcmp(bid, "c60fa32908019eecae39ebfe7bac5755dc35cde2") == 0) {
+    return {0xb7bc210, 0x9f84100, 0x9f9156c, 0x13a557b0, 0x82e80f0};  // 1.26.62.1
+  }
+  return {};
+}
+
+void flog(const char *fmt, ...) {
+  static std::atomic<int> writes{0};
+  static std::atomic<bool> rotated{false};
+  if (++writes % 400 == 0 && !rotated.exchange(true)) {
+    const std::string p = g_data_dir + "/probe.log";
+    if (FILE *f = fopen(p.c_str(), "rb")) {
+      fseek(f, 0, SEEK_END);
+      const long sz = ftell(f);
+      fclose(f);
+      if (sz > 4 * 1024 * 1024) std::remove(p.c_str());
+    }
+    rotated.store(false);
+  }
+  char buf[1024];
+  va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
+  LOGI("%s", buf);
+  if (g_log_path.empty()) return;
+  FILE *f = fopen(g_log_path.c_str(), "a");
+  if (!f) return;
+  fprintf(f, "%s\n", buf); fclose(f);
+}
+
+void putString(unsigned char *dst, std::string_view s) {
+  std::memset(dst, 0, 24);
+  if (s.size() <= 22) { dst[0] = (unsigned char)(s.size() << 1); std::memcpy(dst + 1, s.data(), s.size()); }
+  else { dst[0] = 1; *(size_t *)(dst + 8) = s.size(); *(const char **)(dst + 16) = s.data(); }
+}
+
+bool setup_paths() {
+  const char *dirs[] = {
+      "/sdcard/Android/media/org.levimc.launcher/minecraft/com.mojang.minecraftpe/mods/DangoProbe/data",
+      "/storage/emulated/0/Android/media/org.levimc.launcher/minecraft/com.mojang.minecraftpe/mods/DangoProbe/data",
+  };
+  for (const char *d : dirs) {
+    std::error_code ec;
+    std::filesystem::create_directories(d, ec);
+    std::string p = std::string(d) + "/probe.log";
+    FILE *f = fopen(p.c_str(), "a");
+    if (f) { fclose(f); g_log_path = p; g_data_dir = d; return true; }
+  }
+  return false;
+}
+
+char g_build_id[64] = {};
+constexpr const char *kExpectedBuildId = "e96ddd68541814923c35460f8b99f27a66c51232";
+
+int lib_phdr_cb(struct dl_phdr_info *info, size_t, void *) {
+  if (!info->dlpi_name || !std::strstr(info->dlpi_name, "libminecraftpe.so")) return 0;
+  uintptr_t base = (uintptr_t)info->dlpi_addr;
+  g_lib_base.store(base);
+  for (int i = 0; i < info->dlpi_phnum; ++i) {
+    const ElfW(Phdr) &ph = info->dlpi_phdr[i];
+    if (ph.p_type != PT_NOTE) continue;
+    const unsigned char *p = (const unsigned char *)(base + ph.p_vaddr);
+    size_t remain = ph.p_memsz;
+    while (remain >= sizeof(ElfW(Nhdr))) {
+      const auto *nh = (const ElfW(Nhdr) *)p;
+      size_t total = sizeof(ElfW(Nhdr)) + ((nh->n_namesz + 3) & ~3u) + ((nh->n_descsz + 3) & ~3u);
+      if (!total || total > remain) break;
+      const char *name = (const char *)(p + sizeof(ElfW(Nhdr)));
+      if (nh->n_type == NT_GNU_BUILD_ID && nh->n_namesz >= 3 && std::strncmp(name, "GNU", 3) == 0) {
+        const unsigned char *desc = p + sizeof(ElfW(Nhdr)) + ((nh->n_namesz + 3) & ~3u);
+        size_t nn = nh->n_descsz > 32 ? 32 : nh->n_descsz;
+        for (size_t k = 0; k < nn; ++k)
+          snprintf(g_build_id + k * 2, sizeof(g_build_id) - k * 2, "%02x", desc[k]);
+        return 1;
+      }
+      p += total; remain -= total;
+    }
+  }
+  return 1;
+}
+
+// ---- ctor detour ----------------------------------------------------------
+using CtorFn = void *(*)(void *, void *, void *, void *, void *, void *, void *, void *);
+CtorFn g_ctor_orig = nullptr;
+
+void *ctor_detour(void *self, void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7) {
+  void *ret = g_ctor_orig(self, a1, a2, a3, a4, a5, a6, a7);
+  int n = g_ctor_calls.fetch_add(1) + 1;
+  const uintptr_t self_raw = (uintptr_t)self;
+  const uintptr_t self_u = untag(self_raw);
+  const uintptr_t vptr = self_u ? *(uintptr_t *)self_u : 0;
+  const uintptr_t lb = g_lib_base.load();
+  // 放宽 vtable 校验：vptr 落在游戏库的只读数据区（vtable 所在）即认为是目标实例
+  const bool vt_ok = (vptr >= lb + 0x10000000ULL && vptr < lb + 0x16000000ULL);
+  if (vt_ok || vptr == lb + g_addrs.vt_listener) {
+    // 关键：每次都更新为最新的相机实例（切换世界/进出服务器会重建相机对象）
+    const uintptr_t prev_inst = g_inst.exchange(self_u);
+    if (prev_inst == 0) {
+      flog("ctor: FIRST instance=0x%llx raw=0x%llx (call #%d) vptr=0x%llx lib=0x%llx",
+           (unsigned long long)self_u, (unsigned long long)self_raw, n, (unsigned long long)vptr,
+           (unsigned long long)g_lib_base.load());
+      unsigned char head[64];
+      std::memcpy(head, (void *)self_u, sizeof(head));
+      char hex[3 * 64 + 1]; int k = 0;
+      for (int i = 0; i < 64; ++i) k += snprintf(hex + k, 4, "%02x", head[i]);
+      flog("ctor: head64=%s", hex);
+    } else if (prev_inst != self_u) {
+      flog("ctor: instance switched 0x%llx -> 0x%llx (call #%d)",
+           (unsigned long long)prev_inst, (unsigned long long)self_u, n);
+    } else if (n <= 40 || n % 200 == 0) {
+      flog("ctor: instance call #%d self=0x%llx vptr=0x%llx", n, (unsigned long long)self_u,
+           (unsigned long long)vptr);
+    }
+  } else if (n <= 5) {
+    flog("ctor: call #%d self=0x%llx vptr=0x%llx (not match)", n,
+         (unsigned long long)(uintptr_t)self, (unsigned long long)vptr);
+  }
+  return ret;
+}
+
+// ---- 安全读实例内存（限制在其所在 mapping 内）+ 矩阵扫描 -------------------
+size_t safe_read(uintptr_t inst_raw, unsigned char *out, size_t want) {
+  uintptr_t inst = inst_raw & 0x00FFFFFFFFFFFFFFULL;
+  size_t allowed = 0;
+  if (FILE *m = fopen("/proc/self/maps", "r")) {
+    char line[512];
+    while (fgets(line, sizeof(line), m)) {
+      unsigned long s = 0, e = 0;
+      if (sscanf(line, "%lx-%lx", &s, &e) != 2) continue;
+      if (s <= inst && inst < e) { allowed = (size_t)(e - inst); break; }
+    }
+    fclose(m);
+  }
+  if (allowed == 0) return 0;
+  size_t n = want < allowed ? want : allowed;
+  std::memcpy(out, (void *)inst, n);
+  return n;
+}
+
+void scan_matrices(const unsigned char *buf, size_t n, int snap) {
+  const float *f = (const float *)buf;
+  size_t cnt = n / 4;
+  int found_p = 0, found_v = 0;
+  for (size_t i = 0; i + 16 <= cnt; ++i) {
+    const float *m = f + i;
+    // 列主序 GL 风格投影矩阵: [f,0,0,0, 0,g,0,0, 0,0,a,-1, 0,0,b,0]
+    if (std::fabs(m[11] + 1.0f) < 0.01f && std::fabs(m[15]) < 0.01f &&
+        std::fabs(m[12]) < 0.001f && std::fabs(m[13]) < 0.001f &&
+        std::fabs(m[0]) > 0.1f && std::fabs(m[5]) > 0.1f && found_p < 3) {
+      ++found_p;
+      flog("snap%d PROJ? off=+0x%zx m=%.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f",
+           snap, i * 4, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11],
+           m[12], m[13], m[14], m[15]);
+    }
+    // 世界矩阵/视图矩阵: 最后一行 0,0,0,1 且 3x3 近似正交
+    if (std::fabs(m[3]) < 0.001f && std::fabs(m[7]) < 0.001f && std::fabs(m[11]) < 0.001f &&
+        std::fabs(m[15] - 1.0f) < 0.01f && found_v < 4) {
+      float r0 = m[0] * m[0] + m[1] * m[1] + m[2] * m[2];
+      float r1 = m[4] * m[4] + m[5] * m[5] + m[6] * m[6];
+      if (std::fabs(r0 - 1.0f) < 0.05f && std::fabs(r1 - 1.0f) < 0.05f) {
+        ++found_v;
+        flog("snap%d MATR? off=+0x%zx m=%.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f",
+             snap, i * 4, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11],
+             m[12], m[13], m[14], m[15]);
+      }
+    }
+  }
+}
+
+void snapshot_worker() {
+  // 等实例出现，最多等 90 秒
+  for (int i = 0; i < 900 && g_inst.load() == 0 && g_running.load(); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  if (g_inst.load() == 0) { flog("snap: no instance, abort"); return; }
+  for (int k = 0; k < 6 && g_running.load(); ++k) {
+    uintptr_t inst = g_inst.load();
+    std::string path = g_data_dir + "/inst_" + std::to_string(k) + ".bin";
+    std::vector<unsigned char> buf(0x4000, 0);
+    size_t got = safe_read(inst, buf.data(), buf.size());
+    if (FILE *f = fopen(path.c_str(), "wb")) {
+      fwrite(buf.data(), 1, got, f);
+      fclose(f);
+    }
+    flog("snap: #%d inst=0x%llx got=0x%zx -> %s", k, (unsigned long long)inst, got, path.c_str());
+    scan_matrices(buf.data(), got, k);
+    g_snaps.fetch_add(1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  }
+}
+
+
+// ---- 相机矩阵 -> 世界点投影 ------------------------------------------------
+constexpr size_t kOffWorld = 0x7d8;   // 相机世界矩阵（row3 = 位置）
+constexpr size_t kOffView  = 0xeb0;   // 世界->相机旋转（3x3，行）
+constexpr size_t kOffProj  = 0xef0;   // 投影矩阵（列主序）
+constexpr size_t kInstRead = 0x1000;
+
+struct CameraSnapshot {
+  float world[16];
+  float view[16];
+  float proj[16];
+};
+
+struct InstRange { uintptr_t start = 0, end = 0; bool valid = false; };
+InstRange g_inst_range;
+
+bool refresh_inst_range(uintptr_t inst) {
+  if (FILE *m = fopen("/proc/self/maps", "r")) {
+    char line[512];
+    while (fgets(line, sizeof(line), m)) {
+      unsigned long s = 0, e = 0;
+      if (sscanf(line, "%lx-%lx", &s, &e) != 2) continue;
+      if (s <= inst && inst < e) {
+        g_inst_range = {s, e, true};
+        fclose(m);
+        return true;
+      }
+    }
+    fclose(m);
+  }
+  return false;
+}
+
+bool read_camera(CameraSnapshot &cs) {
+  uintptr_t inst = g_inst.load();
+  if (!inst) return false;
+  if (!g_inst_range.valid || inst < g_inst_range.start ||
+      inst + kInstRead > g_inst_range.end) {
+    if (!refresh_inst_range(inst)) return false;
+  }
+  const uintptr_t lb = g_lib_base.load();
+  const uintptr_t vptr = *(uintptr_t *)inst;
+  // LevelRendererCamera / Listeners / Player 的 vtable 都在同一簇内
+  constexpr uintptr_t kVtClusterLo = 0x13a55000;
+  constexpr uintptr_t kVtClusterHi = 0x13a57000;
+  if (vptr < lb + kVtClusterLo || vptr >= lb + kVtClusterHi) return false;
+  std::memcpy(cs.world, (void *)(inst + kOffWorld), 64);
+  std::memcpy(cs.view,  (void *)(inst + kOffView), 64);
+  std::memcpy(cs.proj,  (void *)(inst + kOffProj), 64);
+  return true;
+}
+
+// 世界点 -> HUD 像素坐标。返回 false 表示在相机后面
+bool project_point(const CameraSnapshot &cs, float wx, float wy, float wz,
+                   float hudW, float hudH, float &sx, float &sy, float &depth) {
+  const float *W = cs.world;   // row3 = 相机位置；row0/row1/row2 = right/up/back
+  const float *V = cs.view;    // 世界->相机旋转，行 = 相机基向量
+  const float *P = cs.proj;    // 列主序: f=P[0], g=P[5]
+  const float tx = W[12], ty = W[13], tz = W[14];
+  const float dx = wx - tx, dy = wy - ty, dz = wz - tz;
+  // p_cam = (p_world - t) * V
+  const float xc = dx * V[0] + dy * V[4] + dz * V[8];
+  const float yc = dx * V[1] + dy * V[5] + dz * V[9];
+  const float zc = dx * V[2] + dy * V[6] + dz * V[10];
+  if (zc >= -0.05f) return false;              // 在相机后/贴脸
+  const float iw = 1.0f / (-zc);
+  const float ndcX = P[0] * xc * iw;
+  const float ndcY = P[5] * yc * iw;
+  sx = (ndcX * 0.5f + 0.5f) * hudW;
+  sy = (1.0f - (ndcY * 0.5f + 0.5f)) * hudH;
+  depth = -zc;
+  return true;
+}
+
+
+
+
+// ---- 从游戏 APK 里提取 hbui 资源（routes.json / html / css）----------------
+#include <zlib.h>
+
+struct ZipEntryInfo {
+  std::string name;
+  uint32_t method = 0;
+  uint32_t comp_size = 0;
+  uint32_t uncomp_size = 0;
+  uint32_t local_off = 0;
+};
+
+bool extract_zip_matching(const char *apk_path, const std::string &out_dir,
+                          const std::string &log_name) {
+  FILE *f = fopen(apk_path, "rb");
+  if (!f) { flog("apk: open failed %s", apk_path); return false; }
+  fseek(f, 0, SEEK_END);
+  long size = ftell(f);
+  if (size < 100) { fclose(f); return false; }
+  // 找 EOCD
+  long tail = size > 0x20000 ? size - 0x20000 : 0;
+  std::vector<unsigned char> buf(0x20000);
+  fseek(f, tail, SEEK_SET);
+  size_t got = fread(buf.data(), 1, buf.size(), f);
+  long eocd = -1;
+  for (long i = (long)got - 22; i >= 0; --i) {
+    if (buf[i] == 0x50 && buf[i + 1] == 0x4b && buf[i + 2] == 0x05 && buf[i + 3] == 0x06) { eocd = tail + i; break; }
+  }
+  if (eocd < 0) { fclose(f); return false; }
+  auto rd32 = [&](long off) { unsigned char b[4]; fseek(f, off, SEEK_SET); if (fread(b,1,4,f)!=4) return 0u; return (uint32_t)(b[0]|(b[1]<<8)|(b[2]<<16)|(b[3]<<24)); };
+  auto rd16 = [&](long off) { unsigned char b[2]; fseek(f, off, SEEK_SET); if (fread(b,1,2,f)!=2) return 0u; return (uint32_t)(b[0]|(b[1]<<8)); };
+  uint32_t cd_off = rd32(eocd + 16);
+  uint32_t cd_count = rd16(eocd + 10);
+  flog("apk: %s entries=%u cd=0x%x", apk_path, cd_count, cd_off);
+
+  std::string listing;
+  int extracted = 0;
+  long p = cd_off;
+  for (uint32_t e = 0; e < cd_count && e < 20000; ++e) {
+    unsigned char h[46];
+    fseek(f, p, SEEK_SET);
+    if (fread(h, 1, 46, f) != 46) break;
+    if (!(h[0]==0x50&&h[1]==0x4b&&h[2]==0x01&&h[3]==0x02)) break;
+    uint32_t method = h[10]|(h[11]<<8);
+    uint32_t comp = h[20]|(h[21]<<8)|(h[22]<<16)|((uint32_t)h[23]<<24);
+    uint32_t uncomp = h[24]|(h[25]<<8)|(h[26]<<16)|((uint32_t)h[27]<<24);
+    uint32_t nlen = h[28]|(h[29]<<8);
+    uint32_t elen = h[30]|(h[31]<<8);
+    uint32_t clen = h[32]|(h[33]<<8);
+    uint32_t lho = h[42]|(h[43]<<8)|(h[44]<<16)|((uint32_t)h[45]<<24);
+    std::vector<char> name(nlen + 1);
+    fseek(f, p + 46, SEEK_SET);
+    fread(name.data(), 1, nlen, f);
+    name[nlen] = 0;
+    std::string nm(name.data());
+    p += 46 + nlen + elen + clen;
+
+    if (nm.find("hbui/") == std::string::npos) continue;
+    listing += nm + "\n";
+    const bool want = (nm.find("routes") != std::string::npos && nm.size() > 5 &&
+                       (nm.rfind(".json") == nm.size() - 5)) ||
+                      (nm.size() > 5 && nm.rfind(".html") == nm.size() - 5);
+    if (!want || extracted >= 30) continue;
+
+    // 读 local header
+    unsigned char lh[30];
+    fseek(f, lho, SEEK_SET);
+    if (fread(lh, 1, 30, f) != 30) continue;
+    uint32_t lnlen = lh[26]|(lh[27]<<8);
+    uint32_t lelen = lh[28]|(lh[29]<<8);
+    long data_off = (long)lho + 30 + lnlen + lelen;
+    std::vector<unsigned char> cbuf(comp ? comp : 1);
+    fseek(f, data_off, SEEK_SET);
+    if (fread(cbuf.data(), 1, comp, f) != comp) continue;
+    std::vector<unsigned char> obuf(uncomp ? uncomp : 1);
+    bool ok = false;
+    if (method == 0) { std::memcpy(obuf.data(), cbuf.data(), comp < uncomp ? comp : uncomp); ok = true; }
+    else if (method == 8) {
+      z_stream zs{};
+      if (inflateInit2(&zs, -15) == Z_OK) {
+        zs.next_in = cbuf.data(); zs.avail_in = comp;
+        zs.next_out = obuf.data(); zs.avail_out = uncomp;
+        ok = (inflate(&zs, Z_FINISH) == Z_STREAM_END);
+        inflateEnd(&zs);
+      }
+    }
+    if (!ok) continue;
+    std::string safe = nm;
+    for (auto &ch : safe) if (ch == '/') ch = '_';
+    std::string out = out_dir + "/apk_" + log_name + "_" + safe;
+    if (FILE *of = fopen(out.c_str(), "wb")) {
+      fwrite(obuf.data(), 1, uncomp, of);
+      fclose(of);
+      ++extracted;
+      flog("apk: extracted %s (%u B)", nm.c_str(), uncomp);
+    }
+  }
+  if (!listing.empty()) {
+    std::string out = out_dir + "/apk_" + log_name + "_list.txt";
+    if (FILE *of = fopen(out.c_str(), "wb")) { fwrite(listing.data(), 1, listing.size(), of); fclose(of); }
+  }
+  fclose(f);
+  return extracted > 0;
+}
+
+void dump_apk_assets() {
+  if (g_data_dir.empty()) return;
+  std::vector<std::string> apks;
+  if (FILE *m = fopen("/proc/self/maps", "r")) {
+    char line[1024];
+    while (fgets(line, sizeof(line), m)) {
+      char path[512] = {};
+      // 行格式 ... /path
+      char *slash = strchr(line, '/');
+      if (!slash) continue;
+      std::snprintf(path, sizeof(path), "%s", slash);
+      std::string s(path);
+      while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+      if (s.size() > 4 && s.rfind(".apk") == s.size() - 4) {
+        bool dup = false;
+        for (auto &a : apks) if (a == s) dup = true;
+        if (!dup) apks.push_back(s);
+      }
+    }
+    fclose(m);
+  }
+  flog("apk: found %zu apk paths", apks.size());
+  for (size_t i = 0; i < apks.size(); ++i) {
+    flog("apk[%zu]: %s", i, apks[i].c_str());
+    extract_zip_matching(apks[i].c_str(), g_data_dir, std::to_string(i));
+  }
+}
+
+
+// ===========================================================================
+// OreUI 资源服务：hook HybridResourceHandler::onResourceRequest（66.1 @ 0x9f841e0）
+// 签名（来自 LHolo 安卓版反汇编）：
+//   ResourceHandlerStatus onResourceRequest(this, ResourceRequest const& req,
+//                                           ResourceResponse& resp)
+//   - req 偏移 0：absoluteUrl（std::string，alternate libc++ 布局）
+//   - resp 偏移 0：IAsyncResourceResponse*
+//   - GetSpace  vtable+0x10 / SetStatus vtable+0x30 / SetHeader vtable+0x40
+//   - 返回 0=Success, 1=Failure
+// ===========================================================================
+using OnResourceRequestFn = long (*)(void *, const void *, void *);
+OnResourceRequestFn g_orig_onrequest = nullptr;
+
+// 读取 alternate libc++ 布局的 std::string
+std::string read_alt_string(const void *p) {
+  if (!p) return {};
+  auto *b = (const unsigned char *)p;
+  if (b[0] & 1) {  // 长串：size@+8, data@+16
+    size_t n = *(const size_t *)(b + 8);
+    const char *d = *(const char *const *)(b + 16);
+    if (!d || n > 4096) return {};
+    return std::string(d, n);
+  }
+  size_t n = b[0] >> 1;  // 短串：len<<1, data@+1
+  if (n > 22) return {};
+  return std::string((const char *)b + 1, n);
+}
+
+bool read_file_text(const std::string &path, std::string &out) {
+  FILE *f = fopen(path.c_str(), "rb");
+  if (!f) return false;
+  fseek(f, 0, SEEK_END);
+  long n = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (n < 0 || n > 4 * 1024 * 1024) { fclose(f); return false; }
+  out.resize((size_t)n);
+  size_t got = fread(&out[0], 1, out.size(), f);
+  fclose(f);
+  out.resize(got);
+  return got > 0;
+}
+
+// 返回：0=Success 1=Failure -1=不接管（走原逻辑）
+struct DangoSong { int id; const char *name; const char *artist; };
+static const DangoSong kSongs[] = {
+    {1403318151, "把回忆拼好给你", "王贰浪"},
+    {186016,     "晴天",         "周杰伦"},
+    {386538,     "夜曲",         "周杰伦"},
+    {28815250,   "起风了",       "买辣椒也用券"},
+    {1407551413, "句号",         "G.E.M.邓紫棋"},
+};
+constexpr int kSongCount = (int)(sizeof(kSongs) / sizeof(kSongs[0]));
+std::atomic<int> g_song_idx{0};
+std::atomic<int> g_song_id{1403318151};
+std::atomic<bool> g_stream_mode{true};   // true=在线流，false=本地文件
+std::string g_local_audio_path;
+static std::mutex g_title_mu;
+static std::string g_now_title;
+void set_now_title(const std::string &t) { std::lock_guard<std::mutex> lk(g_title_mu); g_now_title = t; }
+std::string get_now_title() { std::lock_guard<std::mutex> lk(g_title_mu); return g_now_title; }
+std::atomic<int> g_switch_req{-1};       // 切歌请求（>=0 表示目标索引）
+std::atomic<int> g_seek_req{-1};         // 跳转请求（ms，<0 无）
+std::atomic<int> g_volume{100};          // 0-100
+std::atomic<bool> g_lyric_random{false}; // true=每条歌词随机出现几秒，false=常驻
+
+// 菜单状态（JS 通过 /hbui/dango-cmd.js 查询/控制）
+void on_play_pause(std::string_view, int, float);
+void on_toggle_lyrics(std::string_view, int, float);
+extern std::atomic<bool> g_menu_open;
+extern std::atomic<bool> g_paused;
+extern std::atomic<bool> g_ball_visible;
+extern std::atomic<int> g_lyric_style;
+extern std::atomic<int> g_lyric_scale;
+extern std::atomic<int> g_ball_scale;
+extern std::atomic<int> g_line_lead;
+extern std::atomic<bool> g_show_spectrum;
+extern std::atomic<bool> g_show_player;
+extern jfloat g_overlay_w;
+extern std::atomic<int> g_lyric_theme;
+extern std::atomic<bool> g_show_trans;
+extern std::atomic<bool> g_show_spectrum;
+extern std::atomic<bool> g_show_player;
+extern jfloat g_overlay_w;
+extern std::atomic<int> g_lyric_scale;
+extern std::atomic<int> g_ball_scale;
+extern std::atomic<int> g_pos_ms;
+extern std::atomic<int> g_dur_ms;
+extern std::atomic<bool> g_audio_started;
+extern std::atomic<bool> g_lyrics_on;
+extern std::string g_cookie;
+extern std::atomic<int> g_login_state;
+extern std::mutex g_login_mu;
+extern std::string g_qr_matrix;
+extern int g_qr_size;
+void audio_thread();
+void build_qr();
+void login_start();
+void login_load_cookie();
+std::atomic<bool> g_paused_js{false};
+void *g_router_for_push = nullptr;
+std::atomic<bool> g_route_ready{false};
+long (*g_push_orig)(void *, void *, int) = nullptr;
+std::string g_last_route;
+std::mutex g_last_route_mu;
+void restore_last_route();
+
+void fill_alt_string(unsigned char *dst, const std::string &s) {
+  std::memset(dst, 0, 24);
+  if (s.size() <= 22) {
+    dst[0] = (unsigned char)(s.size() << 1);
+    std::memcpy(dst + 1, s.data(), s.size());
+  } else {
+    dst[0] = 1;
+    *(size_t *)(dst + 8) = s.size();
+    *(const char **)(dst + 16) = s.data();
+  }
+}
+
+extern std::atomic<bool> g_menu_soft;
+extern std::atomic<bool> g_menu_open;
+
+
+// ===================== MD5 / AES-128-ECB（网易云 eapi 签名） =====================
+struct Md5Ctx { uint32_t a, b, c, d; uint64_t len; unsigned char buf[64]; };
+static const uint32_t MD5_K[64] = {
+  0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,0xa8304613,0xfd469501,
+  0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,0x6b901122,0xfd987193,0xa679438e,0x49b40821,
+  0xf61e2562,0xc040b340,0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,
+  0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,0x676f02d9,0x8d2a4c8a,
+  0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,
+  0x289b7ec6,0xeaa127fa,0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,
+  0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,0xffeff47d,0x85845dd1,
+  0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391};
+static const int MD5_S[64] = {
+  7,12,17,22, 7,12,17,22, 7,12,17,22, 7,12,17,22,
+  5,9,14,20, 5,9,14,20, 5,9,14,20, 5,9,14,20,
+  4,11,16,23, 4,11,16,23, 4,11,16,23, 4,11,16,23,
+  6,10,15,21, 6,10,15,21, 6,10,15,21, 6,10,15,21};
+static void md5_block(Md5Ctx &c, const unsigned char *p) {
+  uint32_t m[16];
+  for (int i = 0; i < 16; ++i) m[i] = (uint32_t)p[i*4] | ((uint32_t)p[i*4+1] << 8) | ((uint32_t)p[i*4+2] << 16) | ((uint32_t)p[i*4+3] << 24);
+  uint32_t a = c.a, b = c.b, cc = c.c, d = c.d;
+  for (int i = 0; i < 64; ++i) {
+    uint32_t f, g;
+    if (i < 16) { f = (b & cc) | (~b & d); g = i; }
+    else if (i < 32) { f = (d & b) | (~d & cc); g = (5 * i + 1) % 16; }
+    else if (i < 48) { f = b ^ cc ^ d; g = (3 * i + 5) % 16; }
+    else { f = cc ^ (b | ~d); g = (7 * i) % 16; }
+    uint32_t tmp = d; d = cc; cc = b;
+    b = b + (((a + f + MD5_K[i] + m[g]) << MD5_S[i]) | ((a + f + MD5_K[i] + m[g]) >> (32 - MD5_S[i])));
+    a = tmp;
+  }
+  c.a += a; c.b += b; c.c += cc; c.d += d;
+}
+static std::string md5_hex(const std::string &in) {
+  Md5Ctx c{}; c.a = 0x67452301; c.b = 0xefcdab89; c.c = 0x98badcfe; c.d = 0x10325476;
+  const unsigned char *p = (const unsigned char *)in.data();
+  size_t n = in.size(), i = 0;
+  for (; i + 64 <= n; i += 64) md5_block(c, p + i);
+  unsigned char tail[128]{};
+  size_t rem = n - i;
+  memcpy(tail, p + i, rem);
+  tail[rem] = 0x80;
+  size_t tl = (rem < 56) ? 64 : 128;
+  uint64_t bits = (uint64_t)n * 8;
+  for (int k = 0; k < 8; ++k) tail[tl - 8 + k] = (unsigned char)(bits >> (8 * k));
+  for (size_t off = 0; off < tl; off += 64) md5_block(c, tail + off);
+  unsigned char out[16];
+  uint32_t h[4] = {c.a, c.b, c.c, c.d};
+  for (int k = 0; k < 4; ++k) for (int j = 0; j < 4; ++j) out[k*4+j] = (unsigned char)(h[k] >> (8*j));
+  static const char *hexd = "0123456789abcdef";
+  std::string s;
+  for (int k = 0; k < 16; ++k) { s += hexd[out[k] >> 4]; s += hexd[out[k] & 15]; }
+  return s;
+}
+
+// --- AES-128 加密（ECB） ---
+static const unsigned char AES_SBOX[256] = {
+0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16};
+static unsigned char aes_mul2(unsigned char x) { return (unsigned char)((x << 1) ^ ((x & 0x80) ? 0x1b : 0)); }
+static void aes_expand(const unsigned char *key, unsigned char rk[176]) {
+  unsigned char rc = 1;
+  memcpy(rk, key, 16);
+  for (int i = 16; i < 176; i += 4) {
+    unsigned char t[4] = {rk[i-4], rk[i-3], rk[i-2], rk[i-1]};
+    if (i % 16 == 0) {
+      unsigned char tmp = t[0];
+      t[0] = AES_SBOX[t[1]] ^ rc; t[1] = AES_SBOX[t[2]]; t[2] = AES_SBOX[t[3]]; t[3] = AES_SBOX[tmp];
+      rc = aes_mul2(rc);
+    }
+    for (int k = 0; k < 4; ++k) rk[i+k] = rk[i-16+k] ^ t[k];
+  }
+}
+static void aes_encrypt_block(const unsigned char in[16], unsigned char out[16], const unsigned char rk[176]) {
+  unsigned char s[16]; memcpy(s, in, 16);
+  auto addrk = [&](int r) { for (int i = 0; i < 16; ++i) s[i] ^= rk[r*16+i]; };
+  auto sub = [&]() { for (int i = 0; i < 16; ++i) s[i] = AES_SBOX[s[i]]; };
+  auto shift = [&]() {
+    unsigned char t[16];
+    t[0]=s[0]; t[1]=s[5]; t[2]=s[10]; t[3]=s[15];
+    t[4]=s[4]; t[5]=s[9]; t[6]=s[14]; t[7]=s[3];
+    t[8]=s[8]; t[9]=s[13]; t[10]=s[2]; t[11]=s[7];
+    t[12]=s[12]; t[13]=s[1]; t[14]=s[6]; t[15]=s[11];
+    memcpy(s, t, 16);
+  };
+  auto mix = [&]() {
+    for (int c = 0; c < 4; ++c) {
+      unsigned char *p = s + c * 4;
+      unsigned char a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3];
+      unsigned char t = a0 ^ a1 ^ a2 ^ a3;
+      p[0] ^= t ^ aes_mul2(a0 ^ a1);
+      p[1] ^= t ^ aes_mul2(a1 ^ a2);
+      p[2] ^= t ^ aes_mul2(a2 ^ a3);
+      p[3] ^= t ^ aes_mul2(a3 ^ a0);
+    }
+  };
+  addrk(0);
+  for (int r = 1; r <= 10; ++r) { sub(); shift(); if (r != 10) mix(); addrk(r); }
+  memcpy(out, s, 16);
+}
+static std::string aes128_ecb_hex(const std::string &plain, const std::string &key) {
+  unsigned char rk[176];
+  aes_expand((const unsigned char *)key.data(), rk);
+  std::string data = plain;
+  size_t pad = 16 - (data.size() % 16);
+  data.append(pad, (char)pad);
+  static const char *hexd = "0123456789ABCDEF";
+  std::string out;
+  for (size_t off = 0; off < data.size(); off += 16) {
+    unsigned char blk[16], enc[16];
+    memcpy(blk, data.data() + off, 16);
+    aes_encrypt_block(blk, enc, rk);
+    for (int i = 0; i < 16; ++i) { out += hexd[enc[i] >> 4]; out += hexd[enc[i] & 15]; }
+  }
+  return out;
+}
+
+// eapi 签名：path 形如 /api/ucenter/login/qrCode
+static std::string eapi_params(const std::string &path, const std::string &json, const std::string &key) {
+  const std::string digest = md5_hex("nobody" + path + "use" + json + "md5forencrypt");
+  const std::string text = path + "-36cd479b6b5-" + json + "-36cd479b6b5-" + digest;
+  return "params=" + aes128_ecb_hex(text, key);
+}
+
+int serve_ours(const std::string &url_in, void *resp) {
+  std::string url = url_in;
+  std::string query;
+  auto qpos = url.find('?');
+  if (qpos != std::string::npos) { query = url.substr(qpos + 1); url = url.substr(0, qpos); }
+
+  std::string contents, ctype;
+  bool dynamic = false;
+  if (url == "ui://./hbui/index.html") {
+    if (!read_file_text(g_data_dir + "/ui_index_injected.html", contents) || contents.empty()) return 1;
+    ctype = "text/html; charset=utf-8";
+  } else if (url == "ui://./hbui/dango-menu.css") {
+    if (!read_file_text(g_data_dir + "/dango-menu.css", contents) || contents.empty()) return 1;
+    ctype = "text/css; charset=utf-8";
+  } else if (url == "ui://./hbui/dango-menu.js") {
+    if (!read_file_text(g_data_dir + "/dango-menu.js", contents) || contents.empty()) return 1;
+    if (g_login_state.load() == 1 && query.find("poll") != std::string::npos) {
+      build_qr();
+      std::lock_guard<std::mutex> lk(g_login_mu);
+      if (!g_qr_matrix.empty())
+        contents += "window.__dangoState.qr=\"" + g_qr_matrix + "\";window.__dangoState.qrsize=" +
+                    std::to_string(g_qr_size) + ";";
+    }
+    ctype = "application/javascript; charset=utf-8";
+  } else if (url == "ui://./hbui/dango-cmd.js") {
+    // 命令通道
+    if (query.find("cmd=login") != std::string::npos) login_start();
+    else if (query.find("cmd=logout") != std::string::npos) {
+      { std::lock_guard<std::mutex> lk(g_login_mu); g_cookie.clear(); }
+      remove((g_data_dir + "/cookies.txt").c_str());
+      g_login_state.store(0);
+    }
+    else if (query.find("cmd=next") != std::string::npos) {
+      int nx = (g_song_idx.load() + 1) % kSongCount; g_switch_req.store(nx);
+    } else if (query.find("cmd=prev") != std::string::npos) {
+      int nx = (g_song_idx.load() + kSongCount - 1) % kSongCount; g_switch_req.store(nx);
+    } else if (query.find("cmd=seek") != std::string::npos) {
+      auto p = query.find("ms=");
+      if (p != std::string::npos) g_seek_req.store(std::atoi(query.c_str() + p + 3));
+    } else if (query.find("cmd=vol") != std::string::npos) {
+      auto p = query.find("v=");
+      if (p != std::string::npos) g_volume.store(std::atoi(query.c_str() + p + 2));
+    } else if (query.find("cmd=lyricmode") != std::string::npos) {
+      g_lyric_random.store(!g_lyric_random.load());
+    }
+    else if (query.find("cmd=ball") != std::string::npos) {
+      const bool v = !g_ball_visible.load();
+      g_ball_visible.store(v);
+      FILE *bf = fopen((g_data_dir + "/ball_hidden.flag").c_str(), v ? "rb" : "wb");
+      if (bf) fclose(bf);
+      if (!v) { /* 隐藏：写文件 */ FILE *mf = fopen((g_data_dir + "/ball_hidden.flag").c_str(), "wb"); if (mf) fclose(mf); }
+      else remove((g_data_dir + "/ball_hidden.flag").c_str());
+      flog("ball visible -> %d", (int)v);
+    }
+    else if (query.find("cmd=toggle") != std::string::npos) on_play_pause({}, 0, 0.0f);
+    else if (query.find("cmd=lyrics") != std::string::npos) on_toggle_lyrics({}, 0, 0.0f);
+    else if (query.find("cmd=style") != std::string::npos) {
+      auto p = query.find("v=");
+      if (p != std::string::npos) { int v = std::atoi(query.c_str() + p + 2); g_lyric_style.store(v); flog("cmd: style -> %d", v); }
+    } else if (query.find("cmd=theme") != std::string::npos) {
+      auto p = query.find("v=");
+      if (p != std::string::npos) { int v = std::atoi(query.c_str() + p + 2); g_lyric_theme.store(v); flog("cmd: theme -> %d", v); }
+    } else if (query.find("cmd=tr") != std::string::npos) {
+      g_show_trans.store(!g_show_trans.load()); flog("cmd: trans -> %d", (int)g_show_trans.load());
+    } else if (query.find("cmd=spec") != std::string::npos) {
+      g_show_spectrum.store(!g_show_spectrum.load()); flog("cmd: spec -> %d", (int)g_show_spectrum.load());
+    } else if (query.find("cmd=player") != std::string::npos) {
+      g_show_player.store(!g_show_player.load()); flog("cmd: player -> %d", (int)g_show_player.load());
+    } else if (query.find("cmd=lsize") != std::string::npos) {
+      auto p = query.find("v=");
+      if (p != std::string::npos) { int v = std::atoi(query.c_str() + p + 2); if(v<50)v=50; if(v>200)v=200; g_lyric_scale.store(v); flog("cmd: lsize -> %d", v); }
+    } else if (query.find("cmd=bsize") != std::string::npos) {
+      auto p = query.find("v=");
+      if (p != std::string::npos) { int v = std::atoi(query.c_str() + p + 2); if(v<60)v=60; if(v>180)v=180; g_ball_scale.store(v); g_overlay_w = 144.0f*(float)v/100.0f; flog("cmd: bsize -> %d", v); }
+    }
+    else if (query.find("cmd=close") != std::string::npos) { g_menu_open.store(false); g_menu_soft.store(false); restore_last_route(); }
+    contents = "window.__dangoState={open:" + std::string(g_menu_open.load() ? "true" : "false") +
+               ",started:" + std::string(g_audio_started.load() ? "true" : "false") +
+               ",paused:" + std::string(g_paused.load() ? "true" : "false") +
+               ",lyrics:" + std::string(g_lyrics_on.load() ? "true" : "false") +
+               ",pos:" + std::to_string(g_pos_ms.load() > 0 ? g_pos_ms.load() : 0) +
+               ",dur:" + std::to_string(g_dur_ms.load()) +
+               ",title:\"" + std::string(kSongs[g_song_idx.load() < kSongCount ? g_song_idx.load() : 0].name) +
+               " - " + std::string(kSongs[g_song_idx.load() < kSongCount ? g_song_idx.load() : 0].artist) + "\"" +
+               ",idx:" + std::to_string(g_song_idx.load()) +
+               ",count:" + std::to_string(kSongCount) +
+               ",vol:" + std::to_string(g_volume.load()) +
+               ",lyricrandom:" + std::string(g_lyric_random.load() ? "true" : "false") +
+               ",style:" + std::to_string(g_lyric_style.load()) +
+               ",theme:" + std::to_string(g_lyric_theme.load()) +
+               ",trans:" + (g_show_trans.load() ? "true" : "false") +
+               ",spec:" + (g_show_spectrum.load() ? "true" : "false") +
+               ",player:" + (g_show_player.load() ? "true" : "false") +
+               ",lsize:" + std::to_string(g_lyric_scale.load()) +
+               ",bsize:" + std::to_string(g_ball_scale.load()) +
+               ",ball:" + std::string(g_ball_visible.load() ? "1" : "0") +
+               ",login:" + std::to_string(g_login_state.load()) + "};";
+    if (g_login_state.load() == 1 && query.find("poll") != std::string::npos) {
+      build_qr();
+      std::lock_guard<std::mutex> lk(g_login_mu);
+      if (!g_qr_matrix.empty())
+        contents += "window.__dangoState.qr=\"" + g_qr_matrix + "\";window.__dangoState.qrsize=" +
+                    std::to_string(g_qr_size) + ";";
+    }
+    ctype = "application/javascript; charset=utf-8";
+    dynamic = true;
+  } else {
+    return -1;
+  }
+  (void)dynamic;
+  auto *target = *(void **)resp;
+  if (!target) { flog("oreui: no response target"); return 1; }
+  void *vtbl = *(void **)target;
+  if (!vtbl) { flog("oreui: no vtable"); return 1; }
+  auto fn_get_space = *(void **)((char *)vtbl + 0x10);
+  auto fn_set_status = *(void **)((char *)vtbl + 0x30);
+  auto fn_set_header = *(void **)((char *)vtbl + 0x40);
+  if (!fn_get_space || !fn_set_status || !fn_set_header) { flog("oreui: missing vtable slots"); return 1; }
+  using GetSpaceFn = void *(*)(void *, unsigned long);
+  using SetStatusFn = void (*)(void *, int);
+  using SetHeaderFn = void (*)(void *, const char *, const char *);
+  void *dest = ((GetSpaceFn)fn_get_space)(target, (unsigned long)contents.size());
+  if (!dest) { flog("oreui: GetSpace null"); return 1; }
+  std::memcpy(dest, contents.data(), contents.size());
+  ((SetStatusFn)fn_set_status)(target, 200);
+  ((SetHeaderFn)fn_set_header)(target, "Content-Type", ctype.c_str());
+  ((SetHeaderFn)fn_set_header)(target, "Cache-Control", "no-store");
+  if (url != "ui://./hbui/dango-cmd.js") flog("oreui: served %s (%zu bytes)", url.c_str(), contents.size());
+  return 0;
+}
+
+// ---- 自绘球的触摸（hook onTouchEventNative，JNI MotionEvent） ----------------
+std::atomic<float> g_ball_x{-1.0f}, g_ball_y{-1.0f};  // -1 = 自动位置
+std::atomic<bool> g_ball_drag{false};
+std::atomic<bool> g_ball_consumed{false};
+float g_ball_grab_dx = 0, g_ball_grab_dy = 0;
+float g_ball_down_x = 0, g_ball_down_y = 0;
+float g_ball_r = 52.0f;
+void toggle_menu();
+void nm_update(JNIEnv *env);
+void nm_tap(JNIEnv *env, float x, float y);
+int nm_hit_test(float x, float y);
+extern std::atomic<int> g_preview_until;
+static void scan_local_music();
+static void auto_import_music();
+static void extract_zips_in_music_dir();
+extern std::atomic<bool> g_lyric_reset;
+extern std::atomic<bool> g_lyric_blank;
+static void play_local_track(int i);
+void play_local_ncm(const std::string &path);
+extern std::vector<std::pair<std::string, std::string>> g_local_tracks;
+int g_local_page = 0;
+std::atomic<bool> g_local_delete_mode{false};
+std::atomic<int> g_local_cur{-1};   // 当前本地曲目索引（-1 = 在线）
+std::atomic<int> g_local_pending{ -1 };
+void query_display_size(JNIEnv *env);
+
+using AMGetActionFn = int (*)(void *, void *);
+using AMGetXFn = float (*)(void *, void *, int);
+using AMGetYFn = float (*)(void *, void *, int);
+using AMGetCountFn = long (*)(void *, void *);
+AMGetActionFn p_get_action = nullptr;
+AMGetXFn p_get_x = nullptr;
+AMGetYFn p_get_y = nullptr;
+AMGetCountFn p_get_count = nullptr;
+
+void load_amotion() {
+  static bool done = false;
+  if (done) return;
+  done = true;
+  void *h = dlopen("libandroid.so", RTLD_NOW);
+  if (!h) { flog("touch: libandroid dlopen failed"); return; }
+  p_get_action = (AMGetActionFn)dlsym(h, "AMotionEvent_getAction");
+  p_get_x = (AMGetXFn)dlsym(h, "AMotionEvent_getX");
+  p_get_y = (AMGetYFn)dlsym(h, "AMotionEvent_getY");
+  p_get_count = (AMGetCountFn)dlsym(h, "AMotionEvent_getPointerCount");
+  flog("touch: amotion action=%p x=%p y=%p", (void *)p_get_action, (void *)p_get_x, (void *)p_get_y);
+}
+
+using TouchFn = long (*)(void *, void *, long, void *, int, int, int, int, int, long, long,
+                         int, int, int, int, int, int, int, float, float);
+TouchFn g_touch_orig = nullptr;
+
+// 返回 1 = 我们消费了这次触摸，0 = 交给游戏
+// ---- 启动器全局触摸桥：hook 导出的 PreloaderInput.nativeOnTouch --------------
+using PreloaderTouchFn = bool (*)(void *, void *, int, int, float, float, int);
+void overlay_move(float x, float y);
+extern jfloat g_overlay_w;
+PreloaderTouchFn g_pl_touch_orig = nullptr;
+std::atomic<int> g_ptouch_down_x{-1}, g_ptouch_down_y{-1};
+std::atomic<bool> g_ball_dragging{false};
+
+void toggle_menu();
+void nm_tap(JNIEnv *env, float x, float y);
+void query_display_size(JNIEnv *env);
+
+std::atomic<int> g_phys_w{0}, g_phys_h{0};
+
+void query_display_size(JNIEnv *env) {
+  if (!env || g_phys_w.load() > 0) return;
+  jclass at = env->FindClass("android/app/ActivityThread");
+  if (!at) { env->ExceptionClear(); return; }
+  jmethodID cur = env->GetStaticMethodID(at, "currentApplication", "()Landroid/app/Application;");
+  jobject app = cur ? env->CallStaticObjectMethod(at, cur) : nullptr;
+  if (env->ExceptionCheck()) { env->ExceptionClear(); return; }
+  if (!app) return;
+  jclass ctx = env->FindClass("android/content/Context");
+  jmethodID resM = env->GetMethodID(ctx, "getResources", "()Landroid/content/res/Resources;");
+  jobject res = env->CallObjectMethod(app, resM);
+  jclass resCls = env->FindClass("android/content/res/Resources");
+  jmethodID dmM = env->GetMethodID(resCls, "getDisplayMetrics", "()Landroid/util/DisplayMetrics;");
+  jobject dm = env->CallObjectMethod(res, dmM);
+  jclass dmCls = env->FindClass("android/util/DisplayMetrics");
+  jfieldID wf = env->GetFieldID(dmCls, "widthPixels", "I");
+  jfieldID hf = env->GetFieldID(dmCls, "heightPixels", "I");
+  if (wf && hf) {
+    g_phys_w.store(env->GetIntField(dm, wf));
+    g_phys_h.store(env->GetIntField(dm, hf));
+    flog("display: %dx%d", g_phys_w.load(), g_phys_h.load());
+  }
+  if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
+void overlay_create(JNIEnv *env);
+static void jni_log_exception(JNIEnv *env, const char *where);
+static JNIEnv *ui_env();
+void overlay_ensure(JNIEnv *env);
+void overlay_refresh(JNIEnv *env);
+extern std::atomic<bool> g_overlay_ready;
+extern std::atomic<bool> g_overlay_tried;
+
+extern std::atomic<bool> g_nm_on;
+extern jobject g_nm_root, g_nm_wm, g_nm_wmp;
+void nm_selfheal(JNIEnv *env);
+void nm_close(JNIEnv *env);
+std::atomic<bool> g_nm_native_touch{false};
+std::atomic<float> g_touch_dx{-156.0f};   // 触摸坐标 X 偏移校正（实测值）
+jobject g_tap_listener = nullptr;
+void tap_native(JNIEnv *env, jclass cls, jint id);
+void nm_tap(JNIEnv *env, float x, float y);
+void apply_eq(JNIEnv *env);
+extern std::mutex g_nm_mu;
+extern jobject g_overlay_view;
+extern jobject g_overlay_activity;
+extern jobject g_overlay_container;
+extern bool g_overlay_system;
+extern jobject g_overlay_wm, g_overlay_wmp;
+extern bool g_overlay_use_wm;
+
+bool pl_touch_detour(void *env, void *self, int action, int pointerId, float x, float y, int extra) {
+  if (!g_overlay_ready.load()) {
+    static std::atomic<long long> last_try{0};
+    const long long nowms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (nowms - last_try.load() > 1200) { last_try.store(nowms); overlay_create((JNIEnv *)env); }
+  } else if (g_overlay_ready.load() && (action & 0xff) == 0) {
+    static std::atomic<long long> last_refresh{0};
+    const long long nowms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (nowms - last_refresh.load() > 1500) {
+      last_refresh.store(nowms);
+      overlay_refresh((JNIEnv *)env);
+    }
+  }
+  static std::atomic<int> n{0};
+  const int idx = n.fetch_add(1) + 1;
+  if (idx <= 12) flog("pltouch #%d action=%d id=%d x=%.1f y=%.1f extra=%d", idx, action, pointerId, x, y, extra);
+  bool consumed = false;
+  if ((action & 0xff) == 0) {
+  }
+  if ((action & 0xff) == 0) {
+    JNIEnv *e2 = (JNIEnv *)env;
+    nm_selfheal(e2);
+  }
+  if (g_overlay_use_wm && g_overlay_view && (action & 0xff) == 0) {
+    JNIEnv *e2 = (JNIEnv *)env;
+    jclass vc = e2->FindClass("android/view/View");
+    jmethodID gw = vc ? e2->GetMethodID(vc, "getWidth", "()I") : nullptr;
+    jmethodID gh = vc ? e2->GetMethodID(vc, "getHeight", "()I") : nullptr;
+    jmethodID vis = vc ? e2->GetMethodID(vc, "getVisibility", "()I") : nullptr;
+    jmethodID att = vc ? e2->GetMethodID(vc, "isAttachedToWindow", "()Z") : nullptr;
+    int w2 = gw ? e2->CallIntMethod(g_overlay_view, gw) : -1;
+    int h2 = gh ? e2->CallIntMethod(g_overlay_view, gh) : -1;
+    int v2 = vis ? e2->CallIntMethod(g_overlay_view, vis) : -1;
+    bool a2 = att ? (e2->CallBooleanMethod(g_overlay_view, att) == JNI_TRUE) : false;
+    if (e2->ExceptionCheck()) e2->ExceptionClear();
+    static std::atomic<int> dbg{0};
+    if (dbg.fetch_add(1) < 6) flog("wmball diag: %dx%d vis=%d attached=%d", w2, h2, v2, (int)a2);
+  }
+  // 原生悬浮窗菜单打开时：所有触摸由我们处理（完全挡住游戏）
+  if (g_nm_on.load()) {
+    const int masked = action & 0xff;
+    const float cx_touch = x + g_touch_dx.load();   // 校正后的触摸坐标
+    static std::atomic<int> nm_down_x3{0}, nm_down_y3{0}, nm_down_id{0};
+    if (masked == 0) {
+      nm_down_x3.store((int)cx_touch);
+      nm_down_y3.store((int)y);
+      const int did0 = nm_hit_test(cx_touch, y);
+      nm_down_id.store(did0);
+      flog("touch down raw=(%.0f,%.0f) corrected=(%.0f,%.0f) -> id=%d", x, y, cx_touch, y, did0);
+      return true;
+    }
+    if (masked == 1) {
+      const float tapx = (float)nm_down_x3.load();
+      const float tapy = (float)nm_down_y3.load();
+      const int dx = (int)cx_touch - (int)tapx;
+      const int dy = (int)y - (int)tapy;
+      const int did = nm_down_id.load();
+      // 点球 → 关闭菜单（按下在球附近且几乎没移动）
+      {
+        const float bx2 = g_ball_x.load(), by2 = g_ball_y.load();
+        const float rawx = tapx - g_touch_dx.load();
+        const float bdx = rawx - bx2, bdy = tapy - by2;
+        const float br = g_overlay_w * 0.55f + 24.0f;
+        if (bdx * bdx + bdy * bdy <= br * br && dx * dx + dy * dy < 40 * 40) {
+          flog("nmenu: tap ball -> close");
+          nm_close((JNIEnv *)env);
+          nm_down_id.store(0);
+          return true;
+        }
+      }
+      // 按下与抬起都落在同一个按钮内才触发（防滑动误触）
+      flog("touch up raw=(%.0f,%.0f) downid=%d moved=%d", x, y, did,
+           (int)std::sqrt((double)(dx * dx + dy * dy)));
+      if (did > 0 && dx * dx + dy * dy < 50 * 50) {
+        nm_tap((JNIEnv *)env, tapx, tapy);
+      }
+      nm_down_id.store(0);
+      return true;
+    }
+    return true;
+  }
+  query_display_size((JNIEnv *)env);
+  auto s = pl::modmenu::getHudSurfaceSize();
+  const float sw = s.width > 0 ? s.width : 1920.0f;
+  const float sh = s.height > 0 ? s.height : 1080.0f;
+  const float pw = (float)(g_phys_w.load() > 0 ? g_phys_w.load() : (int)sw);
+  const float ph = (float)(g_phys_h.load() > 0 ? g_phys_h.load() : (int)sh);
+  float bx = g_ball_x.load(), by = g_ball_y.load();
+  if (bx < 0 || by < 0) { bx = pw * 0.06f; by = ph * 0.10f; g_ball_x.store(bx); g_ball_y.store(by); }   // 默认左上角
+  const float r = g_overlay_w * 0.62f + 40.0f;   // 球点击范围（略大于球体）
+  const int masked = action & 0xff;
+  if (pointerId == 0) {
+    if (masked == 0) {
+      const float dx = x - bx, dy = y - by;
+      if (n <= 12) flog("pltouch down: ball=(%.0f,%.0f) touch=(%.0f,%.0f) dist2=%.0f", bx, by, x, y, dx * dx + dy * dy);
+      if (dx * dx + dy * dy <= r * r) {
+        g_ball_dragging.store(true);
+        g_ptouch_down_x.store((int)x);
+        g_ptouch_down_y.store((int)y);
+        consumed = true;
+      }
+    } else if (masked == 2 && g_ball_dragging.load()) {
+      g_ball_x.store(x);
+      g_ball_y.store(y);
+      overlay_move(x, y);
+      consumed = true;
+    } else if (masked == 1 && g_ball_dragging.load()) {
+      g_ball_dragging.store(false);
+      const int dx = (int)x - g_ptouch_down_x.load();
+      const int dy = (int)y - g_ptouch_down_y.load();
+      if (dx * dx + dy * dy < 44 * 44) toggle_menu();   // 点击容差放宽
+      consumed = true;
+    }
+  }
+  if (consumed) return true;
+  if (g_pl_touch_orig) return g_pl_touch_orig(env, self, action, pointerId, x, y, extra);
+  return false;
+}
+
+// ===== 文件导入（系统文件选择器 → 复制到 data/music） =====
+void (*g_doc_result_orig)(void *, void *, int, void *, void *, void *) = nullptr;
+
+std::string jstr(JNIEnv *env, void *s) {
+  if (!env || !s) return {};
+  jstring js = (jstring)s;
+  const char *c = env->GetStringUTFChars(js, nullptr);
+  std::string out = c ? c : "";
+  if (c) env->ReleaseStringUTFChars(js, c);
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  return out;
+}
+
+std::atomic<bool> g_import_pending{false};
+
+// 校验音频/歌词扩展名
+static bool import_ext_ok(const std::string &nameIn) {
+  std::string low = nameIn;
+  for (auto &c : low) c = (char)tolower((unsigned char)c);
+  auto ends = [&](const char *suf) {
+    const size_t n = strlen(suf);
+    return low.size() > n && low.compare(low.size() - n, n, suf) == 0;
+  };
+  return ends(".mp3") || ends(".m4a") || ends(".ogg") || ends(".flac") ||
+         ends(".ncm") || ends(".lrc") || ends(".wav") || ends(".aac");
+}
+
+// 从 zip 流里解压所有音频/歌词到 data/music，返回导入文件数
+static int import_zip_stream(JNIEnv *env, jobject inStream) {
+  if (!env || !inStream) return 0;
+  jclass bisCls = env->FindClass("java/io/BufferedInputStream");
+  jmethodID bisCtor = bisCls ? env->GetMethodID(bisCls, "<init>", "(Ljava/io/InputStream;)V") : nullptr;
+  jobject bis = bisCtor ? env->NewObject(bisCls, bisCtor, inStream) : nullptr;
+  if (!bis) { env->ExceptionClear(); return 0; }
+  jclass zisCls = env->FindClass("java/util/zip/ZipInputStream");
+  jmethodID zisCtor = zisCls ? env->GetMethodID(zisCls, "<init>", "(Ljava/io/InputStream;)V") : nullptr;
+  jobject zis = zisCtor ? env->NewObject(zisCls, zisCtor, bis) : nullptr;
+  if (!zis) { env->ExceptionClear(); return 0; }
+  jmethodID nextEntry = env->GetMethodID(zisCls, "getNextEntry", "()Ljava/util/zip/ZipEntry;");
+  jmethodID readM = env->GetMethodID(zisCls, "read", "([B)I");
+  jclass entCls = env->FindClass("java/util/zip/ZipEntry");
+  jmethodID getName = entCls ? env->GetMethodID(entCls, "getName", "()Ljava/lang/String;") : nullptr;
+  jclass isCls = env->FindClass("java/io/InputStream");
+  jbyteArray buf = env->NewByteArray(65536);
+  std::string tmp(65536, '\0');
+  std::string dir = g_data_dir + "/music";
+  system(("mkdir -p \"" + dir + "\"").c_str());
+  int count = 0;
+  for (int guard = 0; guard < 2000; ++guard) {
+    jobject ent = env->CallObjectMethod(zis, nextEntry);
+    if (!ent || env->ExceptionCheck()) { env->ExceptionClear(); break; }
+    std::string entName;
+    if (getName) {
+      jstring js = (jstring)env->CallObjectMethod(ent, getName);
+      if (js) {
+        const char *c = env->GetStringUTFChars(js, nullptr);
+        if (c) { entName = c; env->ReleaseStringUTFChars(js, c); }
+      }
+    }
+    if (entName.empty() || entName.back() == '/') continue;
+    std::string base = entName;
+    { size_t sl = base.rfind('/'); if (sl != std::string::npos) base = base.substr(sl + 1); }
+    if (!import_ext_ok(base)) continue;
+    const std::string outPath = dir + "/" + base;
+    std::FILE *of = fopen(outPath.c_str(), "wb");
+    if (!of) continue;
+    size_t total = 0;
+    for (;;) {
+      jint n = env->CallIntMethod(zis, readM, buf);
+      if (env->ExceptionCheck()) { env->ExceptionClear(); break; }
+      if (n <= 0) break;
+      env->GetByteArrayRegion(buf, 0, n, (jbyte *)&tmp[0]);
+      fwrite(tmp.data(), 1, (size_t)n, of);
+      total += (size_t)n;
+    }
+    fclose(of);
+    if (total > 512) { ++count; flog("import(zip): %s (%zu bytes)", base.c_str(), total); }
+    else std::remove(outPath.c_str());
+  }
+  jmethodID zisClose = env->GetMethodID(zisCls, "close", "()V");
+  if (zisClose) env->CallVoidMethod(zis, zisClose);
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  return count;
+}
+
+bool copy_content_uri_to_music(JNIEnv *env, jobject activity, const std::string &uri_str) {
+  if (!env || !activity) return false;
+  jclass actCls = env->FindClass("android/app/Activity");
+  jmethodID gcr = actCls ? env->GetMethodID(actCls, "getContentResolver", "()Landroid/content/ContentResolver;") : nullptr;
+  jobject resolver = gcr ? env->CallObjectMethod(activity, gcr) : nullptr;
+  if (!resolver) { env->ExceptionClear(); return false; }
+  jclass uriCls = env->FindClass("android/net/Uri");
+  jmethodID parse = uriCls ? env->GetStaticMethodID(uriCls, "parse", "(Ljava/lang/String;)Landroid/net/Uri;") : nullptr;
+  jobject uri = parse ? env->CallStaticObjectMethod(uriCls, parse, env->NewStringUTF(uri_str.c_str())) : nullptr;
+  if (!uri) { env->ExceptionClear(); return false; }
+  // 文件名：查询 _display_name
+  std::string name;
+  {
+    jclass resCls = env->FindClass("android/content/ContentResolver");
+    jclass strCls = env->FindClass("java/lang/String");
+    jobjectArray proj = env->NewObjectArray(1, strCls, env->NewStringUTF("_display_name"));
+    jmethodID query = resCls ? env->GetMethodID(resCls, "query",
+        "(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;") : nullptr;
+    jobject cur = query ? env->CallObjectMethod(resolver, query, uri, proj, nullptr, nullptr, nullptr) : nullptr;
+    if (cur) {
+      jclass curCls = env->FindClass("android/database/Cursor");
+      jmethodID moveFirst = curCls ? env->GetMethodID(curCls, "moveToFirst", "()Z") : nullptr;
+      jmethodID getStr = curCls ? env->GetMethodID(curCls, "getString", "(I)Ljava/lang/String;") : nullptr;
+      if (moveFirst && getStr && env->CallBooleanMethod(cur, moveFirst) == JNI_TRUE) {
+        jstring nm = (jstring)env->CallObjectMethod(cur, getStr, 0);
+        if (nm) { const char *c = env->GetStringUTFChars(nm, nullptr); if (c) { name = c; env->ReleaseStringUTFChars(nm, c); } }
+      }
+      jmethodID closeM = curCls ? env->GetMethodID(curCls, "close", "()V") : nullptr;
+      if (closeM) env->CallVoidMethod(cur, closeM);
+      if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+  }
+  if (name.empty()) name = "import_" + std::to_string((long long)time(nullptr)) + ".mp3";
+  // 打开输入流复制
+  jclass resCls2 = env->FindClass("android/content/ContentResolver");
+  jmethodID openIS = resCls2 ? env->GetMethodID(resCls2, "openInputStream", "(Landroid/net/Uri;)Ljava/io/InputStream;") : nullptr;
+  jobject is = openIS ? env->CallObjectMethod(resolver, openIS, uri) : nullptr;
+  if (!is) { env->ExceptionClear(); flog("import: openInputStream fail %s", name.c_str()); return false; }
+  std::string dir = g_data_dir + "/music";
+  system(("mkdir -p \"" + dir + "\"").c_str());
+  // zip 压缩包：解压导入
+  {
+    std::string low = name;
+    for (auto &c : low) c = (char)tolower((unsigned char)c);
+    if (low.size() > 4 && low.compare(low.size() - 4, 4, ".zip") == 0) {
+      const int cnt = import_zip_stream(env, is);
+      jclass isClsZ = env->FindClass("java/io/InputStream");
+      jmethodID closeZ = isClsZ ? env->GetMethodID(isClsZ, "close", "()V") : nullptr;
+      if (closeZ) env->CallVoidMethod(is, closeZ);
+      if (env->ExceptionCheck()) env->ExceptionClear();
+      flog("import: zip extracted %d files", cnt);
+      return cnt > 0;
+    }
+  }
+  std::string outPath = dir + "/" + name;
+  std::FILE *of = fopen(outPath.c_str(), "wb");
+  if (!of) { env->ExceptionClear(); flog("import: write fail %s", outPath.c_str()); return false; }
+  jclass isCls = env->FindClass("java/io/InputStream");
+  jmethodID readM = isCls ? env->GetMethodID(isCls, "read", "([B)I") : nullptr;
+  jbyteArray buf = env->NewByteArray(65536);
+  std::string tmp(65536, '\0');
+  size_t total = 0;
+  while (readM) {
+    jint n = env->CallIntMethod(is, readM, buf);
+    if (n <= 0 || env->ExceptionCheck()) { env->ExceptionClear(); break; }
+    env->GetByteArrayRegion(buf, 0, n, (jbyte *)&tmp[0]);
+    fwrite(tmp.data(), 1, (size_t)n, of);
+    total += (size_t)n;
+  }
+  fclose(of);
+  jmethodID closeM2 = isCls ? env->GetMethodID(isCls, "close", "()V") : nullptr;
+  if (closeM2) env->CallVoidMethod(is, closeM2);
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  // 校验格式：只保留音频与歌词
+  {
+    std::string low = name;
+    for (auto &c : low) c = (char)tolower((unsigned char)c);
+    auto ends = [&](const char *suf) {
+      const size_t n = strlen(suf);
+      return low.size() > n && low.compare(low.size() - n, n, suf) == 0;
+    };
+    const bool okType = import_ext_ok(name);
+    if (!okType) {
+      std::remove(outPath.c_str());
+      flog("import: rejected non-audio file %s", name.c_str());
+      return false;
+    }
+  }
+  flog("import: %s -> %s (%zu bytes)", name.c_str(), outPath.c_str(), total);
+  return total > 0;
+}
+
+void import_picker_detour(void *env, void *thiz, int a2, void *s3, void *s4, void *s5) {
+  JNIEnv *e = (JNIEnv *)env;
+  if (g_doc_result_orig) g_doc_result_orig(env, thiz, a2, s3, s4, s5);
+  std::string v3 = jstr(e, s3), v4 = jstr(e, s4), v5 = jstr(e, s5);
+  flog("doc result: a2=%d s3='%s' s4='%s' s5='%s'", a2, v3.c_str(), v4.c_str(), v5.c_str());
+  std::string uri;
+  for (auto *c : {&v3, &v4, &v5}) if (c->rfind("content://", 0) == 0) uri = *c;
+  if (uri.empty() || !g_import_pending.exchange(false)) return;
+  if (copy_content_uri_to_music(e, g_overlay_activity, uri)) {
+    scan_local_music();
+    flog("import: done, tracks=%zu", g_local_tracks.size());
+  }
+}
+
+void install_doc_hook() {
+  void *addr = dlsym(RTLD_DEFAULT, "Java_org_levimc_launcher_preloader_PreloaderInput_nativeOnDocumentResult");
+  if (!addr) { flog("doc: symbol not found"); return; }
+  const int rc = pl::memory::hook(addr, (void *)&import_picker_detour, (void **)&g_doc_result_orig, pl::memory::Normal);
+  flog("doc: hook onDocumentResult @%p rc=%d", addr, rc);
+}
+
+// 打开系统文件选择器
+void open_music_picker(JNIEnv *env) {
+  if (!env || !g_overlay_activity) return;
+  jclass intentCls = env->FindClass("android/content/Intent");
+  jmethodID ctor = intentCls ? env->GetMethodID(intentCls, "<init>", "(Ljava/lang/String;)V") : nullptr;
+  jobject intent = ctor ? env->NewObject(intentCls, ctor, env->NewStringUTF("android.intent.action.OPEN_DOCUMENT")) : nullptr;
+  if (!intent) { env->ExceptionClear(); return; }
+  jmethodID setType = env->GetMethodID(intentCls, "setType", "(Ljava/lang/String;)Landroid/content/Intent;");
+  if (setType) env->CallObjectMethod(intent, setType, env->NewStringUTF("*/*"));
+  jmethodID addCat = env->GetMethodID(intentCls, "addCategory", "(Ljava/lang/String;)Landroid/content/Intent;");
+  if (addCat) env->CallObjectMethod(intent, addCat, env->NewStringUTF("android.intent.category.OPENABLE"));
+  jmethodID putExtra = env->GetMethodID(intentCls, "putExtra", "(Ljava/lang/String;Z)Landroid/content/Intent;");
+  if (putExtra) env->CallObjectMethod(intent, putExtra, env->NewStringUTF("android.intent.extra.ALLOW_MULTIPLE"), JNI_TRUE);
+  g_import_pending.store(true);
+  jclass actCls = env->FindClass("android/app/Activity");
+  jmethodID start = actCls ? env->GetMethodID(actCls, "startActivityForResult", "(Landroid/content/Intent;I)V") : nullptr;
+  if (start) env->CallVoidMethod(g_overlay_activity, start, intent, (jint)7001);
+  if (env->ExceptionCheck()) { jni_log_exception(env, "open_music_picker"); }
+  flog("import: picker opened");
+}
+
+// ===== Activity 生命周期钩子：启动器每次设置 Activity 时重建球（和叶子一样的时机）=====
+void (*g_set_activity_orig)(void *, void *, void *) = nullptr;
+
+void overlay_recreate_for(JNIEnv *env, jobject activity);
+
+void set_activity_detour(void *env, void *thiz, void *activity) {
+  if (g_set_activity_orig) g_set_activity_orig(env, thiz, activity);
+  flog("activity: nativeSetActivity");
+  if (!activity) return;
+  JNIEnv *e = (JNIEnv *)env;
+  overlay_recreate_for(e, (jobject)activity);
+}
+
+void install_activity_hook() {
+  void *addr = dlsym(RTLD_DEFAULT, "Java_org_levimc_launcher_preloader_PreloaderInput_nativeSetActivity");
+  if (!addr) { flog("activity: symbol not found"); return; }
+  const int rc = pl::memory::hook(addr, (void *)&set_activity_detour, (void **)&g_set_activity_orig,
+                                  pl::memory::Normal);
+  flog("activity: hook setActivity @%p rc=%d", addr, rc);
+}
+
+void install_preloader_touch_hook() {
+  void *addr = dlsym(RTLD_DEFAULT, "Java_org_levimc_launcher_preloader_PreloaderInput_nativeOnTouch");
+  if (!addr) { flog("pltouch: symbol not found"); return; }
+  const int rc = pl::memory::hook(addr, (void *)&pl_touch_detour, (void **)&g_pl_touch_orig,
+                                  pl::memory::Normal);
+  flog("pltouch: hook nativeOnTouch @%p rc=%d orig=%p", addr, rc, (void *)g_pl_touch_orig);
+}
+
+long on_touch_jni(void *env, void *thiz, long a2, void *motion, int a4, int a5, int a6, int a7,
+              int a8, long a9, long a10, int a11, int a12, int a13, int a14, int a15,
+              int a16, int a17, float a18, float a19) {
+  static std::atomic<int> logged{0};
+  load_amotion();
+  int action = -1;
+  float x = 0, y = 0;
+  int pointers = 1;
+  if (p_get_action && p_get_x && p_get_y && motion) {
+    action = p_get_action(env, motion);
+    x = p_get_x(env, motion, 0);
+    y = p_get_y(env, motion, 0);
+    if (p_get_count) pointers = p_get_count(env, motion);
+  }
+  const int n = logged.fetch_add(1) + 1;
+  if (n <= 12) {
+    flog("touch #%d raw: x0=%p x1=%p x2=%ld x3=%p a4=%d a5=%d a6=%d a7=%d a8=%d a9=%ld a10=%ld "
+         "a11=%d a12=%d a13=%d a14=%d a15=%d a16=%d a17=%d f18=%.2f f19=%.2f | am action=%d x=%.1f y=%.1f ptr=%d",
+         n, env, thiz, a2, motion, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17,
+         a18, a19, action, x, y, pointers);
+  }
+  bool consumed = false;
+  if (action >= 0 && pointers <= 1) {
+    float cx = g_ball_x.load();
+    float cy = g_ball_y.load();
+    const bool auto_pos = (cx < 0 || cy < 0);
+    if (!auto_pos) {
+      const int masked = action & 0xff;
+      const float dx = x - cx, dy = y - cy;
+      const float dist2 = dx * dx + dy * dy;
+      if (masked == 0 /*DOWN*/) {
+        if (dist2 <= (g_ball_r + 28) * (g_ball_r + 28)) {
+          g_ball_drag.store(true);
+          g_ball_grab_dx = dx;
+          g_ball_grab_dy = dy;
+          g_ball_down_x = x;
+          g_ball_down_y = y;
+          consumed = true;
+          flog("touch: ball DOWN grab=(%.0f,%.0f)", dx, dy);
+        }
+      } else if (masked == 2 /*MOVE*/) {
+        if (g_ball_drag.load()) {
+          g_ball_x.store(x - g_ball_grab_dx);
+          g_ball_y.store(y - g_ball_grab_dy);
+          consumed = true;
+        }
+      } else if (masked == 1 /*UP*/) {
+        if (g_ball_drag.load()) {
+          g_ball_drag.store(false);
+          const float mvx = x - g_ball_down_x, mvy = y - g_ball_down_y;
+          if (mvx * mvx + mvy * mvy < 16 * 16) {
+            flog("touch: ball CLICK -> toggle menu");
+            toggle_menu();
+          }
+          consumed = true;
+        }
+      } else if (masked == 3 /*CANCEL*/) {
+        g_ball_drag.store(false);
+      }
+    }
+  }
+  long ret = 0;
+  if (!consumed) {
+    if (g_touch_orig)
+      ret = g_touch_orig(env, thiz, a2, motion, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13,
+                         a14, a15, a16, a17, a18, a19);
+  } else {
+    ret = 1;
+  }
+  return ret;
+}
+
+// Router::_pushRoute hook（66.1 @ 0x9f9164c）
+long on_push_route(void *router, void *str, int mode, void *a3, void *a4, void *a5, void *a6, void *a7) {
+  if (!g_push_orig) return 0;
+  const uintptr_t r = (uintptr_t)router & 0x00FFFFFFFFFFFFFFULL;
+  if (r && !g_router_for_push) {
+    g_router_for_push = (void *)r;
+    flog("pushRoute: router captured @0x%llx", (unsigned long long)r);
+  }
+  std::string route = read_alt_string(str);
+  if (!route.empty() && route.find("/dango/menu") == std::string::npos) {
+    std::lock_guard<std::mutex> lk(g_last_route_mu);
+    g_last_route = route;
+  }
+  flog("pushRoute: '%s' mode=%d", route.c_str(), mode);
+  (void)a3; (void)a4; (void)a5; (void)a6; (void)a7;
+  return g_push_orig(router, str, mode);
+}
+
+long on_resource_request(void *self, const void *request, void *response) {
+  static std::atomic<int> calls{0};
+  const int n = calls.fetch_add(1) + 1;
+  const std::string url = read_alt_string(request);  // absoluteUrl @ +0
+  if (n <= 12) flog("oreui req #%d url='%s'", n, url.c_str());
+  const int rc = serve_ours(url, response);
+  if (rc >= 0) {
+    flog("oreui req #%d served rc=%d", n, rc);
+    return rc;
+  }
+  if (!g_orig_onrequest) return 1;
+  return g_orig_onrequest(self, request, response);
+}
+
+// ---- 通用安全 hook：保存全部参数寄存器（含 sret x8 与 q0-q7）-------------
+extern "C" void *g_hook_orig[64] = {};
+
+extern "C" void probe_hook_handler(void *regs, int slot);
+
+#define PROBE_STUB(N)                                                        \
+  __attribute__((naked)) void probe_stub_##N() {                             \
+    __asm__ volatile(                                                         \
+        "sub sp, sp, #0x200\n"                                                \
+        "stp x0, x1, [sp, #0]\n"                                              \
+        "stp x2, x3, [sp, #16]\n"                                             \
+        "stp x4, x5, [sp, #32]\n"                                             \
+        "stp x6, x7, [sp, #48]\n"                                             \
+        "str x8, [sp, #64]\n"                                                 \
+        "stp q0, q1, [sp, #80]\n"                                             \
+        "stp q2, q3, [sp, #112]\n"                                            \
+        "stp q4, q5, [sp, #144]\n"                                            \
+        "stp q6, q7, [sp, #176]\n"                                            \
+        "str x30, [sp, #208]\n"                                               \
+        "mov x0, sp\n"                                                        \
+        "mov w1, #" #N "\n"                                                   \
+        "bl probe_hook_handler\n"                                             \
+        "ldr x30, [sp, #208]\n"                                               \
+        "ldp q0, q1, [sp, #80]\n"                                             \
+        "ldp q2, q3, [sp, #112]\n"                                            \
+        "ldp q4, q5, [sp, #144]\n"                                            \
+        "ldp q6, q7, [sp, #176]\n"                                            \
+        "ldr x8, [sp, #64]\n"                                                 \
+        "ldp x6, x7, [sp, #48]\n"                                             \
+        "ldp x4, x5, [sp, #32]\n"                                             \
+        "ldp x2, x3, [sp, #16]\n"                                             \
+        "ldp x0, x1, [sp, #0]\n"                                              \
+        "add sp, sp, #0x200\n"                                                \
+        "adrp x16, g_hook_orig\n"                                             \
+        "add x16, x16, :lo12:g_hook_orig\n"                                   \
+        "ldr x16, [x16, #(8 * " #N ")]\n"                                     \
+        "br x16\n");                                                          \
+  }
+
+PROBE_STUB(0)
+PROBE_STUB(1)
+PROBE_STUB(2)
+PROBE_STUB(3)
+PROBE_STUB(4)
+PROBE_STUB(5)
+PROBE_STUB(6)
+PROBE_STUB(7)
+PROBE_STUB(8)
+PROBE_STUB(9)
+
+// 安全读取：判断地址是否在映射内
+struct MapRange { uintptr_t start, end; };
+MapRange find_range(uintptr_t addr) {
+  MapRange r{0, 0};
+  if (FILE *m = fopen("/proc/self/maps", "r")) {
+    char line[512];
+    while (fgets(line, sizeof(line), m)) {
+      unsigned long s = 0, e = 0;
+      if (sscanf(line, "%lx-%lx", &s, &e) != 2) continue;
+      if (s <= addr && addr < e) { r.start = s; r.end = e; break; }
+    }
+    fclose(m);
+  }
+  return r;
+}
+
+bool printable_span(const unsigned char *p, size_t n) {
+  size_t good = 0;
+  for (size_t i = 0; i < n; ++i) {
+    unsigned char c = p[i];
+    if (c == 0) break;
+    if (c >= 0x20 && c < 0x7f) good++;
+    else if (c >= 0x80) good++;  // 粗略允许 UTF-8
+    else return false;
+  }
+  return good >= 3;
+}
+
+// 尝试把指针当作 std::string 或 C 字符串读出来
+void try_string(uintptr_t p, char *out, size_t cap) {
+  out[0] = 0;
+  if (!p) return;
+  MapRange r = find_range(p);
+  if (!r.start) return;
+  size_t avail = r.end - p;
+  if (avail < 8) return;
+  auto *b = (const unsigned char *)p;
+  // C 字符串
+  size_t n = 0;
+  while (n < avail && n < cap - 1 && b[n]) { out[n] = (char)b[n]; ++n; }
+  out[n] = 0;
+  if (n >= 3 && printable_span(b, n)) return;
+  // std::string：短串 size 在 byte0（两种布局都试）
+  for (int mode = 0; mode < 2; ++mode) {
+    unsigned char sz = b[0];
+    size_t len = (mode == 0) ? (sz >> 1) : sz;
+    if (len >= 3 && len < 200 && (size_t)(1 + len) < avail) {
+      if (printable_span(b + 1, len)) {
+        std::memcpy(out, b + 1, len);
+        out[len] = 0;
+        return;
+      }
+    }
+  }
+  out[0] = 0;
+}
+
+std::atomic<int> g_probe_calls[4];
+
+extern "C" void probe_hook_handler(void *regs, int slot) {
+  if (slot < 0 || slot > 3) return;
+  uintptr_t *r = (uintptr_t *)regs;
+  int n = g_probe_calls[slot].fetch_add(1) + 1;
+  if (n > 12 && n % 200 != 0) return;
+  char s1[256], s2[256];
+  try_string(r[1], s1, sizeof(s1));
+  try_string(r[2], s2, sizeof(s2));
+  flog("oreui[slot%d] #%d this=0x%llx a1=0x%llx '%s' a2=0x%llx '%s'", slot, n,
+       (unsigned long long)r[0], (unsigned long long)r[1], s1,
+       (unsigned long long)r[2], s2);
+}
+
+bool install_probe_hook(int idx, void *target) {
+  void *stub = nullptr;
+  switch (idx) {
+    case 0: stub = (void *)&probe_stub_0; break;
+    case 1: stub = (void *)&probe_stub_1; break;
+    case 2: stub = (void *)&probe_stub_2; break;
+    case 3: stub = (void *)&probe_stub_3; break;
+    default: return false;
+  }
+  const int rc = pl::memory::hook(target, stub, (void **)&g_hook_orig[idx], pl::memory::Normal);
+  flog("oreui hook idx=%d target=0x%llx rc=%d orig=%p", idx, (unsigned long long)(uintptr_t)target, rc,
+       g_hook_orig[idx]);
+  return rc == 0;
+}
+
+// ---- 音频：JNI MediaPlayer -------------------------------------------------
+JavaVM *g_vm = nullptr;
+
+// ---- 原生悬浮球：JNI 在启动器 Activity decorView 上叠加 ImageView -------------
+std::atomic<bool> g_overlay_ready{false};
+std::atomic<bool> g_overlay_moving{false};
+jobject g_overlay_view = nullptr;   // 全局引用
+jobject g_overlay_wm = nullptr;
+jobject g_overlay_wmp = nullptr;
+jobject g_overlay_container = nullptr;
+static jmethodID g_m_updView = nullptr;   // WindowManager.updateViewLayout
+static jfieldID g_f_lpX = nullptr, g_f_lpY = nullptr;
+bool g_overlay_use_wm = false;
+bool g_overlay_system = false;   // true = TYPE_APPLICATION_OVERLAY 系统悬浮窗（不依赖 Activity，常驻）
+jobject g_overlay_parent = nullptr; // decorView 全局引用
+jobject g_overlay_activity = nullptr;
+jfloat g_overlay_w = 144.0f * (float)g_ball_scale.load() / 100.0f;
+
+void overlay_move(float x, float y) {
+  if (!g_overlay_use_wm || !g_overlay_view || !g_overlay_wm || !g_overlay_wmp || !g_m_updView) return;
+  if (!g_f_lpX || !g_f_lpY) return;
+  JNIEnv *env = ui_env();
+  if (!env) return;
+  env->SetIntField(g_overlay_wmp, g_f_lpX, (jint)(x - g_overlay_w * 0.5f));
+  env->SetIntField(g_overlay_wmp, g_f_lpY, (jint)(y - g_overlay_w * 0.5f));
+  env->CallVoidMethod(g_overlay_wm, g_m_updView, g_overlay_view, g_overlay_wmp);
+  if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
+std::atomic<bool> g_overlay_tried{false};
+
+jobject overlay_current_decor(JNIEnv *env) {
+  if (!g_overlay_activity) return nullptr;
+  jclass actCls = env->FindClass("android/app/Activity");
+  jmethodID gw = env->GetMethodID(actCls, "getWindow", "()Landroid/view/Window;");
+  jobject win = gw ? env->CallObjectMethod(g_overlay_activity, gw) : nullptr;
+  if (!win) { if (env->ExceptionCheck()) env->ExceptionClear(); return nullptr; }
+  jclass winCls = env->FindClass("android/view/Window");
+  jmethodID gdv = env->GetMethodID(winCls, "getDecorView", "()Landroid/view/View;");
+  jobject decor = gdv ? env->CallObjectMethod(win, gdv) : nullptr;
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  return decor;
+}
+
+void overlay_refresh(JNIEnv *env) {
+  if (g_overlay_use_wm) return;   // 独立窗口图层无需重挂
+  if (!g_overlay_view || !env) return;
+  jclass vc = env->FindClass("android/view/View");
+  jmethodID att = vc ? env->GetMethodID(vc, "isAttachedToWindow", "()Z") : nullptr;
+  bool isAtt = att ? (env->CallBooleanMethod(g_overlay_view, att) == JNI_TRUE) : false;
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  if (isAtt) {
+    // 已挂载：只把它移到最上层，不重挂（重挂会让它掉到游戏层下面）
+    jclass vg = env->FindClass("android/view/ViewGroup");
+    jmethodID gp = vc ? env->GetMethodID(vc, "getParent", "()Landroid/view/ViewParent;") : nullptr;
+    jobject parent = gp ? env->CallObjectMethod(g_overlay_view, gp) : nullptr;
+    jmethodID bcf = vg ? env->GetMethodID(vg, "bringChildToFront", "(Landroid/view/View;)V") : nullptr;
+    if (bcf && parent) { env->CallVoidMethod(parent, bcf, g_overlay_view); if (env->ExceptionCheck()) env->ExceptionClear(); }
+    return;
+  }
+  // 未挂载：重新添加到当前 decor
+  jobject decor = overlay_current_decor(env);
+  if (!decor) return;
+  jclass vg = env->FindClass("android/view/ViewGroup");
+  jmethodID add = vg ? env->GetMethodID(vg, "addView",
+      "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V") : nullptr;
+  jclass lpCls = env->FindClass("android/widget/FrameLayout$LayoutParams");
+  jmethodID lpCtor = lpCls ? env->GetMethodID(lpCls, "<init>", "(II)V") : nullptr;
+  jobject lp = lpCtor ? env->NewObject(lpCls, lpCtor, (jint)g_overlay_w, (jint)g_overlay_w) : nullptr;
+  if (add && lp) {
+    env->CallVoidMethod(decor, add, g_overlay_view, lp);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    else flog("overlay: re-attached by refresh");
+  }
+}
+
+void overlay_ensure(JNIEnv *env) {
+  if (!g_overlay_view || !g_overlay_parent || !env) return;
+  jclass vcls = env->FindClass("android/view/View");
+  jmethodID att = env->GetMethodID(vcls, "isAttachedToWindow", "()Z");
+  bool isAtt = att ? (env->CallBooleanMethod(g_overlay_view, att) == JNI_TRUE) : false;
+  if (env->ExceptionCheck()) { env->ExceptionClear(); return; }
+  if (isAtt) return;
+  jclass vgCls = env->FindClass("android/view/ViewGroup");
+  jmethodID add = env->GetMethodID(vgCls, "addView",
+                                  "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V");
+  jclass lpCls = env->FindClass("android/widget/FrameLayout$LayoutParams");
+  jmethodID lpCtor = env->GetMethodID(lpCls, "<init>", "(II)V");
+  jobject lp = lpCtor ? env->NewObject(lpCls, lpCtor, (jint)g_overlay_w, (jint)g_overlay_w) : nullptr;
+  if (add && lp) {
+    env->CallVoidMethod(g_overlay_parent, add, g_overlay_view, lp);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    else flog("overlay: re-attached to decorView");
+  }
+  // 重新定位
+  overlay_move(g_ball_x.load() > 0 ? g_ball_x.load() : 2400.0f,
+               g_ball_y.load() > 0 ? g_ball_y.load() : 550.0f);
+}
+
+// 选择一个 decorView 已附着窗口的 Activity（mActivities 里第一个不一定是当前前台）
+jobject find_live_activity(JNIEnv *env) {
+  jclass atCls = env->FindClass("android/app/ActivityThread");
+  jmethodID cur = atCls ? env->GetStaticMethodID(atCls, "currentActivityThread", "()Landroid/app/ActivityThread;") : nullptr;
+  jobject at = cur ? env->CallStaticObjectMethod(atCls, cur) : nullptr;
+  if (!at) { env->ExceptionClear(); return nullptr; }
+  jfieldID actsF = env->GetFieldID(atCls, "mActivities", "Landroid/util/ArrayMap;");
+  jobject map = actsF ? env->GetObjectField(at, actsF) : nullptr;
+  if (!map) { env->ExceptionClear(); return nullptr; }
+  jclass mapCls = env->FindClass("android/util/ArrayMap");
+  jmethodID sizeM = env->GetMethodID(mapCls, "size", "()I");
+  jmethodID valM = env->GetMethodID(mapCls, "valueAt", "(I)Ljava/lang/Object;");
+  jclass recCls = env->FindClass("android/app/ActivityThread$ActivityClientRecord");
+  jfieldID actF = recCls ? env->GetFieldID(recCls, "activity", "Landroid/app/Activity;") : nullptr;
+  jclass actCls2 = env->FindClass("android/app/Activity");
+  jmethodID gw = env->GetMethodID(actCls2, "getWindow", "()Landroid/view/Window;");
+  jclass winCls = env->FindClass("android/view/Window");
+  jmethodID gdv = env->GetMethodID(winCls, "getDecorView", "()Landroid/view/View;");
+  jclass vCls = env->FindClass("android/view/View");
+  jmethodID att = env->GetMethodID(vCls, "isAttachedToWindow", "()Z");
+  jint n = sizeM ? env->CallIntMethod(map, sizeM) : 0;
+  for (jint i = 0; i < n; ++i) {
+    jobject rec = valM ? env->CallObjectMethod(map, valM, i) : nullptr;
+    if (!rec) continue;
+    jobject a = actF ? env->GetObjectField(rec, actF) : nullptr;
+    if (!a) continue;
+    jobject win = gw ? env->CallObjectMethod(a, gw) : nullptr;
+    jobject decor = (win && gdv) ? env->CallObjectMethod(win, gdv) : nullptr;
+    bool ok = (decor && att) ? (env->CallBooleanMethod(decor, att) == JNI_TRUE) : false;
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (ok) {
+      flog("overlay: picked live activity idx=%d", (int)i);
+      return env->NewGlobalRef(a);
+    }
+  }
+  return nullptr;
+}
+
+void overlay_create(JNIEnv *env) {
+  if (g_overlay_view || !env) return;
+  JNIEnv *e = env;
+  auto fail = [&](const char *why) { flog("overlay: fail %s", why); if (e->ExceptionCheck()) e->ExceptionClear(); };
+  jobject activity = g_overlay_activity;
+  // 校验 Activity 是否仍有效（进入世界/回主界面会重建 Activity）
+  if (activity) {
+    jclass actCls = e->FindClass("android/app/Activity");
+    jmethodID gw = actCls ? e->GetMethodID(actCls, "getWindow", "()Landroid/view/Window;") : nullptr;
+    jobject win = gw ? e->CallObjectMethod(activity, gw) : nullptr;
+    jclass winCls = e->FindClass("android/view/Window");
+    jmethodID gdv = winCls ? e->GetMethodID(winCls, "getDecorView", "()Landroid/view/View;") : nullptr;
+    jobject decor0 = gdv ? e->CallObjectMethod(win, gdv) : nullptr;
+    jclass vCls0 = e->FindClass("android/view/View");
+    jmethodID att0 = vCls0 ? e->GetMethodID(vCls0, "isAttachedToWindow", "()Z") : nullptr;
+    bool ok0 = (decor0 && att0) ? (e->CallBooleanMethod(decor0, att0) == JNI_TRUE) : false;
+    if (e->ExceptionCheck()) e->ExceptionClear();
+    if (!ok0) {
+      // 可能是刚 setActivity 还没附着：先保留，尝试用它创建（失败再交给触摸重试）
+      flog("overlay: activity not attached yet (keep)");
+    }
+  }
+  if (!activity) {
+    activity = find_live_activity(e);
+    if (activity) { g_overlay_activity = activity; }
+  }
+  if (!activity) {
+    jclass atCls = e->FindClass("android/app/ActivityThread");
+    jmethodID cur = atCls ? e->GetStaticMethodID(atCls, "currentActivityThread", "()Landroid/app/ActivityThread;") : nullptr;
+    jobject at = cur ? e->CallStaticObjectMethod(atCls, cur) : nullptr;
+    jfieldID actsF = atCls ? e->GetFieldID(atCls, "mActivities", "Landroid/util/ArrayMap;") : nullptr;
+    jobject map = actsF ? e->GetObjectField(at, actsF) : nullptr;
+    jclass mapCls = e->FindClass("android/util/ArrayMap");
+    jmethodID sizeM = mapCls ? e->GetMethodID(mapCls, "size", "()I") : nullptr;
+    jmethodID valM = mapCls ? e->GetMethodID(mapCls, "valueAt", "(I)Ljava/lang/Object;") : nullptr;
+    jclass recCls = e->FindClass("android/app/ActivityThread$ActivityClientRecord");
+    jfieldID actF = recCls ? e->GetFieldID(recCls, "activity", "Landroid/app/Activity;") : nullptr;
+    jint n = sizeM ? e->CallIntMethod(map, sizeM) : 0;
+    for (jint k = 0; k < n && !activity; ++k) {
+      jobject rec = valM ? e->CallObjectMethod(map, valM, k) : nullptr;
+      if (!rec) continue;
+      activity = actF ? e->GetObjectField(rec, actF) : nullptr;
+    }
+    if (!activity) return fail("activity");
+    g_overlay_activity = e->NewGlobalRef(activity);
+  }
+  jclass bf = e->FindClass("android/graphics/BitmapFactory");
+  jmethodID dec = bf ? e->GetStaticMethodID(bf, "decodeFile", "(Ljava/lang/String;)Landroid/graphics/Bitmap;") : nullptr;
+  std::string png = g_data_dir + "/ball.png";
+  jobject bmp = dec ? e->CallStaticObjectMethod(bf, dec, e->NewStringUTF(png.c_str())) : nullptr;
+  if (!bmp) return fail("decodeFile");
+  jclass ivCls = e->FindClass("android/widget/ImageView");
+  jmethodID ivCtor = ivCls ? e->GetMethodID(ivCls, "<init>", "(Landroid/content/Context;)V") : nullptr;
+  jobject iv = ivCtor ? e->NewObject(ivCls, ivCtor, activity) : nullptr;
+  if (!iv) return fail("new ImageView");
+  jmethodID setBmp = e->GetMethodID(ivCls, "setImageBitmap", "(Landroid/graphics/Bitmap;)V");
+  if (setBmp) e->CallVoidMethod(iv, setBmp, bmp);
+  if (g_phys_w.load() <= 0) query_display_size(e);
+  const float pw = (float)(g_phys_w.load() > 0 ? g_phys_w.load() : 2400);
+  const float ph = (float)(g_phys_h.load() > 0 ? g_phys_h.load() : 1200);
+  float bx = g_ball_x.load(), by = g_ball_y.load();
+  if (bx < 0 || by < 0) { bx = pw * 0.06f; by = ph * 0.10f; g_ball_x.store(bx); g_ball_y.store(by); }   // 默认左上角
+  // 优先：系统级悬浮窗（TYPE_APPLICATION_OVERLAY=2038，不需要 Activity token，进出世界不消失）
+  {
+    jclass wmpClsS = e->FindClass("android/view/WindowManager$LayoutParams");
+    jmethodID wmpCtorS = wmpClsS ? e->GetMethodID(wmpClsS, "<init>", "(IIIII)V") : nullptr;
+    jobject wmpS = wmpCtorS ? e->NewObject(wmpClsS, wmpCtorS, (jint)g_overlay_w, (jint)g_overlay_w,
+                                             2038, 8 | 16, -3) : nullptr;
+    jclass ctxClsS = e->FindClass("android/content/Context");
+    jmethodID gssS = ctxClsS ? e->GetMethodID(ctxClsS, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;") : nullptr;
+    jobject wmS = gssS ? e->CallObjectMethod(activity, gssS, e->NewStringUTF("window")) : nullptr;
+    jclass wmClsS = e->FindClass("android/view/WindowManager");
+    jmethodID addS = wmClsS ? e->GetMethodID(wmClsS, "addView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V") : nullptr;
+    if (wmpS && wmS && addS) {
+      jclass vc0 = e->FindClass("android/view/View");
+      jfieldID fgS = e->GetFieldID(wmpClsS, "gravity", "I");
+      jfieldID fxS = e->GetFieldID(wmpClsS, "x", "I");
+      jfieldID fyS = e->GetFieldID(wmpClsS, "y", "I");
+      if (fgS) e->SetIntField(wmpS, fgS, 48 | 3);
+      if (fxS) e->SetIntField(wmpS, fxS, (jint)(bx - g_overlay_w * 0.5f));
+      if (fyS) e->SetIntField(wmpS, fyS, (jint)(by - g_overlay_w * 0.5f));
+      e->CallVoidMethod(wmS, addS, iv, wmpS);
+      if (!e->ExceptionCheck()) {
+        g_overlay_view = e->NewGlobalRef(iv);
+        g_overlay_wm = e->NewGlobalRef(wmS);
+        g_overlay_wmp = e->NewGlobalRef(wmpS);
+        g_overlay_use_wm = true;
+        g_overlay_system = true;
+        g_overlay_ready.store(true);
+        g_f_lpX = fxS; g_f_lpY = fyS;
+        g_m_updView = wmClsS ? e->GetMethodID(wmClsS, "updateViewLayout", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V") : nullptr;
+        flog("overlay: SYSTEM overlay ball added @(%.0f,%.0f)", bx, by);
+        return;
+      }
+      e->ExceptionClear();
+      flog("overlay: system overlay denied, fallback panel");
+    }
+  }
+  // 小窗口（144x144），拖动时只 updateViewLayout
+  jclass wmpCls = e->FindClass("android/view/WindowManager$LayoutParams");
+  jmethodID wmpCtor = wmpCls ? e->GetMethodID(wmpCls, "<init>", "(IIIII)V") : nullptr;
+  jobject wmp = wmpCtor ? e->NewObject(wmpCls, wmpCtor, (jint)g_overlay_w, (jint)g_overlay_w,
+                                        1000, 8 | 16 | 0x100, -3) : nullptr;
+  if (!wmp) return fail("wmp");
+  jclass vCls = e->FindClass("android/view/View");
+  jfieldID fg = e->GetFieldID(wmpCls, "gravity", "I");
+  jfieldID fx = e->GetFieldID(wmpCls, "x", "I");
+  jfieldID fy = e->GetFieldID(wmpCls, "y", "I");
+  jfieldID ftok = e->GetFieldID(wmpCls, "token", "Landroid/os/IBinder;");
+  if (fg) e->SetIntField(wmp, fg, 48 | 3);
+  if (fx) e->SetIntField(wmp, fx, (jint)(bx - g_overlay_w * 0.5f));
+  if (fy) e->SetIntField(wmp, fy, (jint)(by - g_overlay_w * 0.5f));
+  if (ftok) {
+    jclass actCls = e->FindClass("android/app/Activity");
+    jmethodID gw = e->GetMethodID(actCls, "getWindow", "()Landroid/view/Window;");
+    jobject win = gw ? e->CallObjectMethod(activity, gw) : nullptr;
+    jclass winCls = e->FindClass("android/view/Window");
+    jmethodID gdv = e->GetMethodID(winCls, "getDecorView", "()Landroid/view/View;");
+    jobject decor = gdv ? e->CallObjectMethod(win, gdv) : nullptr;
+    jmethodID gwt = vCls ? e->GetMethodID(vCls, "getWindowToken", "()Landroid/os/IBinder;") : nullptr;
+    jobject tok = (decor && gwt) ? e->CallObjectMethod(decor, gwt) : nullptr;
+    if (tok) e->SetObjectField(wmp, ftok, tok);
+  }
+  jclass ctxCls = e->FindClass("android/content/Context");
+  jmethodID gss = ctxCls ? e->GetMethodID(ctxCls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;") : nullptr;
+  jobject wm = gss ? e->CallObjectMethod(activity, gss, e->NewStringUTF("window")) : nullptr;
+  jclass wmCls = e->FindClass("android/view/WindowManager");
+  jclass vgCls = e->FindClass("android/view/ViewGroup");
+  jmethodID addWm = wmCls ? e->GetMethodID(wmCls, "addView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V") : nullptr;
+  if (!wm || !addWm) return fail("wm");
+  e->CallVoidMethod(wm, addWm, iv, wmp);
+  if (e->ExceptionCheck()) { jni_log_exception(e, "ball WM addView"); return fail("WM.addView"); }
+  // 缓存拖动所需 ID（避免每帧查类）
+  g_f_lpX = fx; g_f_lpY = fy;
+  g_m_updView = wmCls ? e->GetMethodID(wmCls, "updateViewLayout", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V") : nullptr;
+  g_overlay_view = e->NewGlobalRef(iv);
+  
+  g_overlay_wm = e->NewGlobalRef(wm);
+  g_overlay_wmp = e->NewGlobalRef(wmp);
+  g_overlay_use_wm = true;
+  g_overlay_ready.store(true);
+  flog("overlay: ball WM window added @(%.0f,%.0f) size=%.0f", bx, by, (double)g_overlay_w);
+}
+
+// 用新的 Activity 重建球窗口（叶子同款生命周期时机）
+void overlay_recreate_for(JNIEnv *env, jobject activity) {
+  if (!env || !activity) return;
+  if (g_overlay_wm && g_overlay_view) {
+    jclass wmCls = env->FindClass("android/view/WindowManager");
+    jmethodID rm = wmCls ? env->GetMethodID(wmCls, "removeView", "(Landroid/view/View;)V") : nullptr;
+    if (rm) env->CallVoidMethod(g_overlay_wm, rm, g_overlay_view);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+  }
+  g_overlay_view = nullptr; g_overlay_wm = nullptr; g_overlay_wmp = nullptr;
+  g_overlay_container = nullptr;
+  g_overlay_use_wm = false;
+  g_overlay_system = false;
+  g_overlay_ready.store(false);
+  g_overlay_activity = env->NewGlobalRef(activity);
+  g_overlay_ready.store(false);   // 等下一次触摸（此时 Activity 已附着）再重建
+  flog("activity: ball pending recreate");
+}
+
+void overlay_resize(JNIEnv *env) {
+  if (!env) return;
+  if (g_overlay_wm && g_overlay_view) {
+    jclass wmCls = env->FindClass("android/view/WindowManager");
+    jmethodID rm = wmCls ? env->GetMethodID(wmCls, "removeView", "(Landroid/view/View;)V") : nullptr;
+    if (rm) env->CallVoidMethod(g_overlay_wm, rm, g_overlay_view);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+  }
+  g_overlay_view = nullptr; g_overlay_wm = nullptr; g_overlay_wmp = nullptr;
+  g_overlay_container = nullptr;
+  g_overlay_use_wm = false; g_overlay_system = false;
+  g_overlay_ready.store(false);
+  overlay_create(env);
+  flog("overlay: resized to %.0f", (double)g_overlay_w);
+}
+
+std::atomic<int> g_pos_ms{-1};
+std::atomic<int> g_dur_ms{0};
+std::atomic<bool> g_audio_started{false};
+std::atomic<bool> g_audio_finished{false};   // 一首歌自然播完
+std::atomic<bool> g_world_ready{false};
+std::atomic<int> g_audio_cmd{0};      // 1 = pause, 2 = resume
+std::atomic<bool> g_paused{false};
+std::string g_font_id;      // 空字符串 = 默认字体
+std::atomic<bool> g_lyrics_on{true};
+std::atomic<int> g_lyric_style{0};   // 0经典 1波浪 2呼吸 3弹跳 4扫光
+std::atomic<int> g_lyric_theme{0};   // 0青 1粉紫 2橙金 3青绿 4纯白
+std::atomic<bool> g_show_trans{true};
+std::atomic<bool> g_show_spectrum{false};   // 频谱功能已移除
+std::atomic<bool> g_show_player{false};
+std::atomic<bool> g_wrap_enabled{false};   // 长句自动换行
+std::atomic<int> g_lyric_spacing{1};       // 0紧凑 1标准 2宽松
+std::atomic<int> g_lyric_linger{1};        // 0短 1标准 2长（停留/淡出）
+std::atomic<int> g_play_mode{0};           // 0列表循环 1单曲循环 2随机播放
+std::atomic<int> g_lyric_pos{1};           // 0近 1标准 2远
+std::atomic<int> g_pace_ms{380};   // 每首歌估算的“每字演唱时长”
+std::atomic<int> g_lyric_sync_ms{0};       // 歌词同步偏移（毫秒，±0.1s 步进）
+std::mutex g_sync_mu;
+std::map<std::string,int> g_sync_map;      // 每首歌记住自己的偏移
+std::string g_cur_song_key;
+void sync_load();
+void sync_save();
+void sync_set_song(const std::string &key);
+std::atomic<bool> g_glow_strong{false};    // 加强辉光（近似 bloom）
+std::mutex g_cover_mu;
+std::vector<unsigned char> g_cover_png;
+std::atomic<long long> g_cover_id{0};
+std::atomic<bool> g_cover_busy{false};
+std::atomic<long long> g_cover_pending{0};
+void request_cover(long long song_id);
+std::atomic<bool> g_lyric_reset{false};    // 请求清空当前歌词
+std::atomic<int> g_song_serial{0};         // 每切换一首歌 +1（用于强制清理残影）
+std::atomic<bool> g_lyric_blank{false};    // 无歌词（纯音乐/加载中）
+std::atomic<int> g_notice_until{0};
+std::mutex g_notice_mu;
+std::string g_notice_text;
+std::atomic<int> g_eq_preset{0};           // 0关 1低音 2流行 3人声
+std::atomic<bool> g_underwater_fx{false};  // 水下音效（闷声）
+std::atomic<int> g_stereo_fx{1};           // 立体声增强（Virtualizer）1=开
+jobject g_mp_global = nullptr;
+jobject g_eq_obj = nullptr;
+int g_audio_session = 0;
+std::atomic<int> g_lyric_scale{100};   // 歌词字号百分比
+std::atomic<int> g_line_lead{260};     // 整句歌词提前出现量(ms)
+std::atomic<int> g_ball_scale{70};     // 悬浮球大小百分比（默认 70%）
+std::mutex g_trans_mu;
+std::vector<std::pair<int, std::string>> g_trans_lines;
+std::atomic<bool> g_menu_open{false};
+std::atomic<bool> g_menu_soft{false};   // 主界面等场景：不切路由，直接在当前页面弹菜单
+std::atomic<bool> g_ball_visible{true};
+std::atomic<bool> g_in_world{false};
+std::atomic<bool> g_restore_req{false};
+
+void restore_last_route() {
+  flog("restore: disabled (safe mode)");
+}
+
+
+// 前向声明（这些定义在文件更后面）
+extern const char *kSvgBall;
+extern const char *kSvgPlay;
+extern const char *kSvgPause;
+extern const char *kSvgLyrics;
+extern const char *kSvgClose;
+void on_play_pause(std::string_view, int, float);
+void on_toggle_lyrics(std::string_view, int, float);
+
+void register_menu_buttons(bool open);
+void register_ball_button();
+bool add_icon_button(const char *id, const char *label, const char *svg,
+                     void (*cb)(std::string_view, int, float));
+
+
+// ===== 工具：JNI 异常日志 / UI 线程 JNIEnv =====
+static void jni_log_exception(JNIEnv *env, const char *where) {
+  if (!env || !env->ExceptionCheck()) return;
+  jthrowable thr = env->ExceptionOccurred();
+  env->ExceptionClear();
+  jclass tc = env->FindClass("java/lang/Throwable");
+  jmethodID ts = tc ? env->GetMethodID(tc, "toString", "()Ljava/lang/String;") : nullptr;
+  if (ts && thr) {
+    jstring js = (jstring)env->CallObjectMethod(thr, ts);
+    if (js) {
+      const char *c = env->GetStringUTFChars(js, nullptr);
+      if (c) { flog("jni exception @%s: %s", where, c); env->ReleaseStringUTFChars(js, c); }
+    }
+  }
+  if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
+static JNIEnv *ui_env() {
+  if (!g_vm) return nullptr;
+  JNIEnv *env = nullptr;
+  jint r = g_vm->GetEnv((void **)&env, JNI_VERSION_1_6);
+  if (r == JNI_EDETACHED) { if (g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return nullptr; }
+  else if (r != JNI_OK) return nullptr;
+  return env;
+}
+
+// ================= 叶子式原生悬浮窗菜单 =================
+std::atomic<bool> g_nm_on{false};
+jobject g_nm_root = nullptr, g_nm_wm = nullptr, g_nm_wmp = nullptr;
+int g_nm_pw = 0, g_nm_ph = 0;
+int g_nm_card_x = 0, g_nm_card_y = 0, g_nm_card_w = 0, g_nm_card_h = 0;
+jobject g_qr_root = nullptr, g_qr_wm = nullptr, g_qr_wmp = nullptr;
+int g_nm_page = 0;   // 0播放 1歌词 2网易云 3关于
+jobject g_wl_root = nullptr, g_wl_wm = nullptr, g_wl_wmp = nullptr;
+std::string g_qr_shown;   // 已显示的二维码内容（避免重复重建）
+
+struct NmBtn { int id; int x, y, w, h; jobject tv; jobject tvGlobal; };
+static std::vector<NmBtn> g_nm_btns;
+static std::mutex g_nm_mu;
+
+static jobject nm_text(JNIEnv *env, jobject ctx, const char *s, float sizePx, jint color) {
+  jclass tv = env->FindClass("android/widget/TextView");
+  if (!tv) { env->ExceptionClear(); return nullptr; }
+  jmethodID ctor = env->GetMethodID(tv, "<init>", "(Landroid/content/Context;)V");
+  jobject o = ctor ? env->NewObject(tv, ctor, ctx) : nullptr;
+  if (!o) { env->ExceptionClear(); return nullptr; }
+  env->CallVoidMethod(o, env->GetMethodID(tv, "setText", "(Ljava/lang/CharSequence;)V"), env->NewStringUTF(s));
+  env->CallVoidMethod(o, env->GetMethodID(tv, "setTextSize", "(IF)V"), (jint)0 /*COMPLEX_UNIT_PX*/, sizePx);
+  {
+    jmethodID ifp = env->GetMethodID(tv, "setIncludeFontPadding", "(Z)V");
+    if (ifp) env->CallVoidMethod(o, ifp, JNI_FALSE);
+  }
+  env->CallVoidMethod(o, env->GetMethodID(tv, "setTextColor", "(I)V"), color);
+  env->CallVoidMethod(o, env->GetMethodID(tv, "setGravity", "(I)V"), 17);
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  return o;
+}
+
+static void nm_add_view(JNIEnv *env, jobject root, jobject child, int x, int y, int w, int h) {
+  jclass vg = env->FindClass("android/view/ViewGroup");
+  jmethodID add = vg ? env->GetMethodID(vg, "addView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V") : nullptr;
+  jclass lpCls = env->FindClass("android/widget/FrameLayout$LayoutParams");
+  jmethodID lpCtor = lpCls ? env->GetMethodID(lpCls, "<init>", "(II)V") : nullptr;
+  jobject lp = lpCtor ? env->NewObject(lpCls, lpCtor, (jint)w, (jint)h) : nullptr;
+  if (!lp) { env->ExceptionClear(); return; }
+  jclass mlp = env->FindClass("android/view/ViewGroup$MarginLayoutParams");
+  jfieldID lm = mlp ? env->GetFieldID(mlp, "leftMargin", "I") : nullptr;
+  jfieldID tm = mlp ? env->GetFieldID(mlp, "topMargin", "I") : nullptr;
+  if (lm) env->SetIntField(lp, lm, x);
+  if (tm) env->SetIntField(lp, tm, y);
+  if (add && child) env->CallVoidMethod(root, add, child, lp);
+  if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
+void tap_native(JNIEnv *env, jclass, jint id) {
+  if (id == -2) {   // 球区域 → 关闭菜单
+    nm_close(env);
+    return;
+  }
+  if (id <= 0) return;
+  float cx = 0, cy = 0;
+  bool found = false;
+  {
+    std::lock_guard<std::mutex> lk(g_nm_mu);
+    for (auto &b : g_nm_btns) {
+      if (b.id == id) { cx = (float)b.x + b.w * 0.5f; cy = (float)b.y + b.h * 0.5f; found = true; break; }
+    }
+  }
+  if (found) {
+    flog("nmenu: native tap id=%d", id);
+    nm_tap(env, cx, cy);
+  }
+}
+
+void nm_setup_native_touch(JNIEnv *env) {
+  if (!env || g_tap_listener) { if (g_tap_listener) g_nm_native_touch.store(true); return; }
+  const std::string path = g_data_dir + "/dango-tap.dex";
+  std::FILE *f = fopen(path.c_str(), "rb");
+  if (!f) { flog("tap: dex missing (%s), fallback manual", path.c_str()); return; }
+  fseek(f, 0, SEEK_END);
+  const long n = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (n <= 0 || n > 1024 * 1024) { fclose(f); flog("tap: dex size bad"); return; }
+  std::vector<unsigned char> dex((size_t)n);
+  const size_t got = fread(dex.data(), 1, dex.size(), f);
+  fclose(f);
+  if (got != dex.size()) { flog("tap: dex read short"); return; }
+  jclass bbCls = env->FindClass("java/nio/ByteBuffer");
+  jmethodID wrap = bbCls ? env->GetStaticMethodID(bbCls, "wrap", "([B)Ljava/nio/ByteBuffer;") : nullptr;
+  jbyteArray arr = env->NewByteArray((jsize)dex.size());
+  env->SetByteArrayRegion(arr, 0, (jsize)dex.size(), (const jbyte *)dex.data());
+  jobject buf = wrap ? env->CallStaticObjectMethod(bbCls, wrap, arr) : nullptr;
+  if (!buf) { env->ExceptionClear(); flog("tap: ByteBuffer fail"); return; }
+  jclass clCls = env->FindClass("java/lang/ClassLoader");
+  jmethodID sysCl = clCls ? env->GetStaticMethodID(clCls, "getSystemClassLoader", "()Ljava/lang/ClassLoader;") : nullptr;
+  jobject parent = sysCl ? env->CallStaticObjectMethod(clCls, sysCl) : nullptr;
+  jclass loaderCls = env->FindClass("dalvik/system/InMemoryDexClassLoader");
+  jmethodID loaderCtor = loaderCls ? env->GetMethodID(loaderCls, "<init>", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V") : nullptr;
+  jobject loader = loaderCtor ? env->NewObject(loaderCls, loaderCtor, buf, parent) : nullptr;
+  if (!loader) { env->ExceptionClear(); flog("tap: InMemoryDexClassLoader fail"); return; }
+  jclass clCls2 = env->FindClass("java/lang/ClassLoader");
+  jmethodID loadCl = clCls2 ? env->GetMethodID(clCls2, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;") : nullptr;
+  jobject cls = loadCl ? env->CallObjectMethod(loader, loadCl, env->NewStringUTF("dango.Tap")) : nullptr;
+  if (!cls || env->ExceptionCheck()) { env->ExceptionClear(); flog("tap: load dango.Tap fail"); return; }
+  JNINativeMethod m[2];
+  m[0].name = (char *)"onTap"; m[0].signature = (char *)"(I)V"; m[0].fnPtr = (void *)&tap_native;
+  m[1].name = (char *)"onLong"; m[1].signature = (char *)"(I)V"; m[1].fnPtr = (void *)&tap_native;
+  const jint rc = env->RegisterNatives((jclass)cls, m, 2);
+  if (rc != 0 || env->ExceptionCheck()) { env->ExceptionClear(); flog("tap: RegisterNatives rc=%d", rc); return; }
+  jmethodID ctor = env->GetMethodID((jclass)cls, "<init>", "()V");
+  jobject inst = ctor ? env->NewObject((jclass)cls, ctor) : nullptr;
+  if (!inst) { env->ExceptionClear(); flog("tap: new Tap fail"); return; }
+  g_tap_listener = env->NewGlobalRef(inst);
+  g_nm_native_touch.store(true);
+  flog("tap: native click listener ready");
+}
+
+static jobject nm_button(JNIEnv *env, jobject root, jobject ctx, int id, int x, int y, int w, int h,
+                         const char *label, float sizePx) {
+  jobject tv = nm_text(env, ctx, label, sizePx, 0xFFEDEDED);
+  if (!tv) return nullptr;
+  jclass vc = env->FindClass("android/view/View");
+  jmethodID setBg = vc ? env->GetMethodID(vc, "setBackgroundColor", "(I)V") : nullptr;
+  if (setBg) env->CallVoidMethod(tv, setBg, 0x9926282Cu);
+  {
+    jclass vc2 = env->FindClass("android/view/View");
+    jmethodID setId = vc2 ? env->GetMethodID(vc2, "setId", "(I)V") : nullptr;
+    if (setId) env->CallVoidMethod(tv, setId, (jint)id);
+    jmethodID setClick = vc2 ? env->GetMethodID(vc2, "setClickable", "(Z)V") : nullptr;
+    if (setClick) env->CallVoidMethod(tv, setClick, JNI_TRUE);
+    if (g_tap_listener) {
+      jmethodID setL = vc2 ? env->GetMethodID(vc2, "setOnClickListener", "(Landroid/view/View$OnClickListener;)V") : nullptr;
+      if (setL) env->CallVoidMethod(tv, setL, g_tap_listener);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+  }
+  nm_add_view(env, root, tv, x, y, w, h);
+  jobject tg = env->NewGlobalRef(tv);
+  g_nm_btns.push_back({id, x, y, w, h, tv, tg});
+  return tv;
+}
+
+static const char *nm_style_name(int i) {
+  static const char *n[] = {"经典", "波浪", "呼吸", "弹跳", "扫光", "抖动", "Folia"};
+  return (i >= 0 && i < 7) ? n[i] : "经典";
+}
+static const char *nm_theme_name(int i) {
+  static const char *n[] = {"青", "粉紫", "橙金", "青绿", "纯白", "Dango原版", "彩虹"};
+  return (i >= 0 && i < 7) ? n[i] : "青";
+}
+
+void nm_close(JNIEnv *env);
+
+static jobject nm_qr_bitmap(JNIEnv *env) {
+  build_qr();
+  std::string mat; int size = 0;
+  { std::lock_guard<std::mutex> lk(g_login_mu); mat = g_qr_matrix; size = g_qr_size; }
+  if (mat.empty() || size <= 0) return nullptr;
+  const int module = 10, quiet = 2;
+  const int dim = (size + quiet * 2) * module;
+  std::vector<jint> px((size_t)dim * dim, 0xFFFFFFFF);
+  for (int y = 0; y < size; ++y)
+    for (int x = 0; x < size; ++x)
+      if (mat[(size_t)y * size + x] == '1') {
+        for (int dy = 0; dy < module; ++dy)
+          for (int dx = 0; dx < module; ++dx) {
+            const int pxx = (x + quiet) * module + dx, pyy = (y + quiet) * module + dy;
+            px[(size_t)pyy * dim + pxx] = 0xFF000000;
+          }
+      }
+  jintArray arr = env->NewIntArray(dim * dim);
+  env->SetIntArrayRegion(arr, 0, dim * dim, px.data());
+  jclass bmpCls = env->FindClass("android/graphics/Bitmap");
+  jclass cfgCls = env->FindClass("android/graphics/Bitmap$Config");
+  jfieldID argb = cfgCls ? env->GetStaticFieldID(cfgCls, "ARGB_8888", "Landroid/graphics/Bitmap$Config;") : nullptr;
+  jobject cfg = argb ? env->GetStaticObjectField(cfgCls, argb) : nullptr;
+  jmethodID create = bmpCls ? env->GetStaticMethodID(bmpCls, "createBitmap",
+      "([IIILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;") : nullptr;
+  if (!create || !cfg) { env->ExceptionClear(); return nullptr; }
+  jobject bmp = env->CallStaticObjectMethod(bmpCls, create, arr, (jint)dim, (jint)dim, cfg);
+  if (env->ExceptionCheck()) { env->ExceptionClear(); return nullptr; }
+  return bmp;
+}
+
+void nm_qr_hide(JNIEnv *env) {
+  if (!g_qr_root) return;
+  if (env && g_qr_wm) {
+    jclass wmCls = env->FindClass("android/view/WindowManager");
+    jmethodID rm = wmCls ? env->GetMethodID(wmCls, "removeView", "(Landroid/view/View;)V") : nullptr;
+    if (rm) env->CallVoidMethod(g_qr_wm, rm, g_qr_root);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+  }
+  g_qr_root = nullptr; g_qr_wm = nullptr; g_qr_wmp = nullptr; g_qr_shown.clear();
+}
+
+void nm_qr_show(JNIEnv *env) {
+  if (!env || !g_overlay_activity) return;
+  if (g_login_state.load() != 1) { nm_qr_hide(env); return; }
+  if (g_qr_root) return;
+  jobject bmp = nm_qr_bitmap(env);
+  if (!bmp) { flog("qr: bitmap fail"); return; }
+  jclass ivCls = env->FindClass("android/widget/ImageView");
+  jmethodID ctor = ivCls ? env->GetMethodID(ivCls, "<init>", "(Landroid/content/Context;)V") : nullptr;
+  jobject iv = ctor ? env->NewObject(ivCls, ctor, g_overlay_activity) : nullptr;
+  if (!iv) { env->ExceptionClear(); return; }
+  jmethodID setBmp = env->GetMethodID(ivCls, "setImageBitmap", "(Landroid/graphics/Bitmap;)V");
+  if (setBmp) env->CallVoidMethod(iv, setBmp, bmp);
+  jclass vc = env->FindClass("android/view/View");
+  jmethodID setBg = vc ? env->GetMethodID(vc, "setBackgroundColor", "(I)V") : nullptr;
+  if (setBg) env->CallVoidMethod(iv, setBg, 0xFFFFFFFF);
+  jclass flCls = env->FindClass("android/widget/FrameLayout");
+  jmethodID flCtor = flCls ? env->GetMethodID(flCls, "<init>", "(Landroid/content/Context;)V") : nullptr;
+  jobject root = flCtor ? env->NewObject(flCls, flCtor, g_overlay_activity) : nullptr;
+  if (!root) { env->ExceptionClear(); return; }
+  jclass vg = env->FindClass("android/view/ViewGroup");
+  jmethodID add = vg ? env->GetMethodID(vg, "addView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V") : nullptr;
+  jclass lpCls = env->FindClass("android/widget/FrameLayout$LayoutParams");
+  jmethodID lpCtor = lpCls ? env->GetMethodID(lpCls, "<init>", "(II)V") : nullptr;
+  jobject lp = lpCtor ? env->NewObject(lpCls, lpCtor, (jint)600, (jint)600) : nullptr;
+  if (add && lp) env->CallVoidMethod(root, add, iv, lp);
+  // 窗口
+  const int screenW = g_phys_w.load() > 0 ? g_phys_w.load() : 2400;
+  const int screenH = g_phys_h.load() > 0 ? g_phys_h.load() : 1200;
+  jclass wmpCls = env->FindClass("android/view/WindowManager$LayoutParams");
+  jmethodID wmpCtor = wmpCls ? env->GetMethodID(wmpCls, "<init>", "(IIIII)V") : nullptr;
+  jobject wmp = wmpCtor ? env->NewObject(wmpCls, wmpCtor, 620, 620, 1000, 8 | 16 | 0x100, -3) : nullptr;
+  if (!wmp) { env->ExceptionClear(); return; }
+  jfieldID fg = env->GetFieldID(wmpCls, "gravity", "I");
+  jfieldID fx = env->GetFieldID(wmpCls, "x", "I");
+  jfieldID fy = env->GetFieldID(wmpCls, "y", "I");
+  jfieldID ftok = env->GetFieldID(wmpCls, "token", "Landroid/os/IBinder;");
+  if (fg) env->SetIntField(wmp, fg, 17);   // CENTER
+  if (fx) env->SetIntField(wmp, fx, 0);
+  if (fy) env->SetIntField(wmp, fy, 0);
+  if (ftok) {
+    jclass actCls = env->FindClass("android/app/Activity");
+    jmethodID gw = env->GetMethodID(actCls, "getWindow", "()Landroid/view/Window;");
+    jobject win = gw ? env->CallObjectMethod(g_overlay_activity, gw) : nullptr;
+    jclass winCls = env->FindClass("android/view/Window");
+    jmethodID gdv = winCls ? env->GetMethodID(winCls, "getDecorView", "()Landroid/view/View;") : nullptr;
+    jobject decor = (win && gdv) ? env->CallObjectMethod(win, gdv) : nullptr;
+    jclass vCls = env->FindClass("android/view/View");
+    jmethodID gwt = vCls ? env->GetMethodID(vCls, "getWindowToken", "()Landroid/os/IBinder;") : nullptr;
+    jobject tok = (decor && gwt) ? env->CallObjectMethod(decor, gwt) : nullptr;
+    if (tok) env->SetObjectField(wmp, ftok, tok);
+  }
+  jclass ctxCls = env->FindClass("android/content/Context");
+  jmethodID gss = ctxCls ? env->GetMethodID(ctxCls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;") : nullptr;
+  jobject wm = gss ? env->CallObjectMethod(g_overlay_activity, gss, env->NewStringUTF("window")) : nullptr;
+  jclass wmCls = env->FindClass("android/view/WindowManager");
+  jmethodID addWm = wmCls ? env->GetMethodID(wmCls, "addView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V") : nullptr;
+  if (!wm || !addWm) { env->ExceptionClear(); return; }
+  env->CallVoidMethod(wm, addWm, root, wmp);
+  if (env->ExceptionCheck()) { jni_log_exception(env, "qr addView"); return; }
+  g_qr_root = env->NewGlobalRef(root);
+  g_qr_wm = env->NewGlobalRef(wm);
+  g_qr_wmp = env->NewGlobalRef(wmp);
+  flog("qr: shown (%d)", (int)g_qr_size);
+}
+
+void save_cookie();
+
+static std::string webview_cookie(JNIEnv *env, const char *url) {
+  jclass cmCls = env->FindClass("android/webkit/CookieManager");
+  jmethodID getInst = cmCls ? env->GetStaticMethodID(cmCls, "getInstance", "()Landroid/webkit/CookieManager;") : nullptr;
+  jobject cm = getInst ? env->CallStaticObjectMethod(cmCls, getInst) : nullptr;
+  jmethodID getCookie = cmCls ? env->GetMethodID(cmCls, "getCookie", "(Ljava/lang/String;)Ljava/lang/String;") : nullptr;
+  if (!cm || !getCookie) { env->ExceptionClear(); return {}; }
+  jstring s = (jstring)env->CallObjectMethod(cm, getCookie, env->NewStringUTF(url));
+  if (!s) { env->ExceptionClear(); return {}; }
+  const char *c = env->GetStringUTFChars(s, nullptr);
+  std::string out = c ? c : "";
+  if (c) env->ReleaseStringUTFChars(s, c);
+  return out;
+}
+
+// 尝试从 WebView cookie 中提取 MUSIC_U 并保存
+bool login_from_webview_cookie(JNIEnv *env) {
+  std::string all = webview_cookie(env, "https://music.163.com");
+  flog("weblogin: cookie len=%zu", all.size());
+  auto p = all.find("MUSIC_U=");
+  if (p == std::string::npos) { flog("weblogin: no MUSIC_U yet"); return false; }
+  size_t e = all.find(';', p);
+  std::string mu = (e == std::string::npos) ? all.substr(p) : all.substr(p, e - p);
+  // 同时带上 __csrf 如果有
+  std::string jar = mu;
+  auto cp = all.find("__csrf=");
+  if (cp != std::string::npos) {
+    size_t ce = all.find(';', cp);
+    jar += "; " + ((ce == std::string::npos) ? all.substr(cp) : all.substr(cp, ce - cp));
+  }
+  { std::lock_guard<std::mutex> lk(g_login_mu); g_cookie = jar; }
+  save_cookie();
+  g_login_state.store(3);
+  flog("weblogin: success, cookie %zu bytes", jar.size());
+  return true;
+}
+
+void nm_web_login_open(JNIEnv *env) {
+  if (!env || !g_overlay_activity) return;
+  if (g_wl_root) return;
+  if (g_phys_w.load() <= 0) query_display_size(env);
+  const int pw = g_phys_w.load() > 0 ? g_phys_w.load() : 2400;
+  const int ph = g_phys_h.load() > 0 ? g_phys_h.load() : 1200;
+  jclass wvCls = env->FindClass("android/webkit/WebView");
+  jmethodID ctor = wvCls ? env->GetMethodID(wvCls, "<init>", "(Landroid/content/Context;)V") : nullptr;
+  jobject wv = ctor ? env->NewObject(wvCls, ctor, g_overlay_activity) : nullptr;
+  if (!wv) { env->ExceptionClear(); flog("weblogin: no WebView"); return; }
+  jclass wvCls2 = env->FindClass("android/webkit/WebView");
+  jmethodID getSet = env->GetMethodID(wvCls2, "getSettings", "()Landroid/webkit/WebSettings;");
+  jobject settings = getSet ? env->CallObjectMethod(wv, getSet) : nullptr;
+  jclass wsCls = env->FindClass("android/webkit/WebSettings");
+  jmethodID setJs = wsCls ? env->GetMethodID(wsCls, "setJavaScriptEnabled", "(Z)V") : nullptr;
+  jmethodID setDom = wsCls ? env->GetMethodID(wsCls, "setDomStorageEnabled", "(Z)V") : nullptr;
+  jmethodID setUa = wsCls ? env->GetMethodID(wsCls, "setUserAgentString", "(Ljava/lang/String;)V") : nullptr;
+  if (settings && setJs) env->CallVoidMethod(settings, setJs, JNI_TRUE);
+  if (settings && setDom) env->CallVoidMethod(settings, setDom, JNI_TRUE);
+  if (settings && setUa) env->CallVoidMethod(settings, setUa, env->NewStringUTF(
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"));
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  jmethodID load = env->GetMethodID(wvCls2, "loadUrl", "(Ljava/lang/String;)V");
+  if (load) env->CallVoidMethod(wv, load, env->NewStringUTF("https://music.163.com/#/login"));
+  {
+    jclass vCls2 = env->FindClass("android/view/View");
+    jmethodID req = vCls2 ? env->GetMethodID(vCls2, "requestFocus", "()Z") : nullptr;
+    if (req) env->CallBooleanMethod(wv, req);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+  }
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  const int ww = pw * 3 / 5, wh = ph * 3 / 4;
+  jclass wmpCls = env->FindClass("android/view/WindowManager$LayoutParams");
+  jmethodID wmpCtor = wmpCls ? env->GetMethodID(wmpCls, "<init>", "(IIIII)V") : nullptr;
+  jobject wmp = wmpCtor ? env->NewObject(wmpCls, wmpCtor, ww, wh, 1000, 0x100 | 0x2000000, -3) : nullptr;
+  if (!wmp) { env->ExceptionClear(); return; }
+  jfieldID fg = env->GetFieldID(wmpCls, "gravity", "I");
+  jfieldID ftok = env->GetFieldID(wmpCls, "token", "Landroid/os/IBinder;");
+  if (fg) env->SetIntField(wmp, fg, 17);
+  if (ftok) {
+    jclass actCls = env->FindClass("android/app/Activity");
+    jmethodID gw = env->GetMethodID(actCls, "getWindow", "()Landroid/view/Window;");
+    jobject win = gw ? env->CallObjectMethod(g_overlay_activity, gw) : nullptr;
+    jclass winCls = env->FindClass("android/view/Window");
+    jmethodID gdv = winCls ? env->GetMethodID(winCls, "getDecorView", "()Landroid/view/View;") : nullptr;
+    jobject decor = (win && gdv) ? env->CallObjectMethod(win, gdv) : nullptr;
+    jclass vCls = env->FindClass("android/view/View");
+    jmethodID gwt = vCls ? env->GetMethodID(vCls, "getWindowToken", "()Landroid/os/IBinder;") : nullptr;
+    jobject tok = (decor && gwt) ? env->CallObjectMethod(decor, gwt) : nullptr;
+    if (tok) env->SetObjectField(wmp, ftok, tok);
+  }
+  jclass ctxCls = env->FindClass("android/content/Context");
+  jmethodID gss = ctxCls ? env->GetMethodID(ctxCls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;") : nullptr;
+  jobject wm = gss ? env->CallObjectMethod(g_overlay_activity, gss, env->NewStringUTF("window")) : nullptr;
+  jclass wmCls = env->FindClass("android/view/WindowManager");
+  jclass vgCls = env->FindClass("android/view/ViewGroup");
+  jmethodID addWm = wmCls ? env->GetMethodID(wmCls, "addView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V") : nullptr;
+  if (!wm || !addWm) { env->ExceptionClear(); return; }
+  env->CallVoidMethod(wm, addWm, wv, wmp);
+  if (env->ExceptionCheck()) { jni_log_exception(env, "weblogin addView"); return; }
+  g_wl_root = env->NewGlobalRef(wv);
+  g_wl_wm = env->NewGlobalRef(wm);
+  g_wl_wmp = env->NewGlobalRef(wmp);
+  flog("weblogin: opened %dx%d", ww, wh);
+}
+
+void nm_web_login_close(JNIEnv *env) {
+  if (env && g_wl_root && g_wl_wm) {
+    jclass wmCls = env->FindClass("android/view/WindowManager");
+    jmethodID rm = wmCls ? env->GetMethodID(wmCls, "removeView", "(Landroid/view/View;)V") : nullptr;
+    if (rm) env->CallVoidMethod(g_wl_wm, rm, g_wl_root);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+  }
+  g_wl_root = nullptr; g_wl_wm = nullptr; g_wl_wmp = nullptr;
+  flog("weblogin: closed");
+}
+
+
+
+// 登录相关前向声明（定义在文件后部）
+extern std::atomic<int> g_login_state;
+extern std::atomic<bool> g_login_busy;
+extern std::mutex g_login_mu;
+extern std::string g_cookie, g_qr_payload, g_qr_matrix;
+extern int g_qr_size;
+void build_qr();
+void save_cookie();
+std::string json_str_field(const std::string &js, const std::string &key);
+int json_int_field(const std::string &js, const std::string &key);
+long long json_ll_field(const std::string &js, const std::string &key);
+
+// ===================== HTTP POST + 网易云 Bodian 扫码登录 =====================
+static std::string url_encode(const std::string &s) {
+  static const char *hex = "0123456789ABCDEF";
+  std::string o;
+  for (unsigned char c : s) {
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') o += (char)c;
+    else { o += '%'; o += hex[c >> 4]; o += hex[c & 15]; }
+  }
+  return o;
+}
+
+std::string http_post_form(const std::string &url, const std::string &body,
+                           const std::string &ua, const std::string &cookie,
+                           const std::string &referer, std::string *setcookies) {
+  std::string out;
+  if (!g_vm) return out;
+  JNIEnv *env = nullptr;
+  bool attached = false;
+  if (g_vm->GetEnv((void **)&env, JNI_VERSION_1_6) == JNI_EDETACHED) {
+    if (g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return out;
+    attached = true;
+  }
+  auto done = [&]() { if (attached) g_vm->DetachCurrentThread(); };
+  jclass urlCls = env->FindClass("java/net/URL");
+  jmethodID ctor = urlCls ? env->GetMethodID(urlCls, "<init>", "(Ljava/lang/String;)V") : nullptr;
+  jobject u = ctor ? env->NewObject(urlCls, ctor, env->NewStringUTF(url.c_str())) : nullptr;
+  if (!u || env->ExceptionCheck()) { env->ExceptionClear(); done(); return out; }
+  jmethodID openM = env->GetMethodID(urlCls, "openConnection", "()Ljava/net/URLConnection;");
+  jobject conn = env->CallObjectMethod(u, openM);
+  if (!conn || env->ExceptionCheck()) { env->ExceptionClear(); done(); return out; }
+  jclass hcCls = env->FindClass("java/net/HttpURLConnection");
+  jmethodID setM = hcCls ? env->GetMethodID(hcCls, "setRequestMethod", "(Ljava/lang/String;)V") : nullptr;
+  jmethodID setDo = hcCls ? env->GetMethodID(hcCls, "setDoOutput", "(Z)V") : nullptr;
+  if (setM) env->CallVoidMethod(conn, setM, env->NewStringUTF("POST"));
+  if (setDo) env->CallVoidMethod(conn, setDo, JNI_TRUE);
+  jclass connCls = env->FindClass("java/net/URLConnection");
+  jmethodID setH = connCls ? env->GetMethodID(connCls, "setRequestProperty", "(Ljava/lang/String;Ljava/lang/String;)V") : nullptr;
+  if (setH) {
+    env->CallVoidMethod(conn, setH, env->NewStringUTF("Content-Type"), env->NewStringUTF("application/x-www-form-urlencoded"));
+    env->CallVoidMethod(conn, setH, env->NewStringUTF("User-Agent"), env->NewStringUTF(ua.c_str()));
+    env->CallVoidMethod(conn, setH, env->NewStringUTF("Referer"), env->NewStringUTF(referer.c_str()));
+    if (!cookie.empty()) env->CallVoidMethod(conn, setH, env->NewStringUTF("Cookie"), env->NewStringUTF(cookie.c_str()));
+    env->CallVoidMethod(conn, setH, env->NewStringUTF("Accept-Encoding"), env->NewStringUTF("identity"));
+    env->CallVoidMethod(conn, setH, env->NewStringUTF("Accept"), env->NewStringUTF("*/*"));
+  }
+  {
+    jmethodID flm = hcCls ? env->GetMethodID(hcCls, "setFixedLengthStreamingMode", "(I)V") : nullptr;
+    flog("dbg: flm=%p doOutput=%p", (void *)flm, (void *)setDo);
+    if (flm) { env->CallVoidMethod(conn, flm, (jint)body.size()); if (env->ExceptionCheck()) jni_log_exception(env, "fixedLen"); }
+  }
+  jmethodID getOS = hcCls ? env->GetMethodID(hcCls, "getOutputStream", "()Ljava/io/OutputStream;") : nullptr;
+  jobject os = getOS ? env->CallObjectMethod(conn, getOS) : nullptr;
+  flog("dbg: getOS=%p os=%p exc=%d", (void *)getOS, (void *)os, (int)env->ExceptionCheck());
+  if (env->ExceptionCheck()) jni_log_exception(env, "getOutputStream");
+  if (os) {
+    jclass osCls = env->FindClass("java/io/OutputStream");
+    jmethodID writeM = osCls ? env->GetMethodID(osCls, "write", "([B)V") : nullptr;
+    if (writeM) {
+      jbyteArray arr = env->NewByteArray((jsize)body.size());
+      env->SetByteArrayRegion(arr, 0, (jsize)body.size(), (const jbyte *)body.data());
+      env->CallVoidMethod(os, writeM, arr);
+      if (env->ExceptionCheck()) { jni_log_exception(env, "POST write"); }
+    }
+    jmethodID flushM = osCls ? env->GetMethodID(osCls, "flush", "()V") : nullptr;
+    if (flushM) env->CallVoidMethod(os, flushM);
+    jmethodID closeM = osCls ? env->GetMethodID(osCls, "close", "()V") : nullptr;
+    if (closeM) env->CallVoidMethod(os, closeM);
+  }
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  // 响应码 + Set-Cookie
+  jmethodID getRC = hcCls ? env->GetMethodID(hcCls, "getResponseCode", "()I") : nullptr;
+  int rc = 0;
+  if (getRC) { rc = env->CallIntMethod(conn, getRC); if (env->ExceptionCheck()) env->ExceptionClear(); }
+  if (setcookies) {
+    jmethodID gfk = hcCls ? env->GetMethodID(hcCls, "getHeaderFieldKey", "(I)Ljava/lang/String;") : nullptr;
+    jmethodID gfv = hcCls ? env->GetMethodID(hcCls, "getHeaderField", "(I)Ljava/lang/String;") : nullptr;
+    for (int i = 0; gfk && gfv && i < 64; ++i) {
+      jstring k = (jstring)env->CallObjectMethod(conn, gfk, i);
+      jstring v = (jstring)env->CallObjectMethod(conn, gfv, i);
+      if (!k || !v) continue;
+      const char *kc = env->GetStringUTFChars(k, nullptr);
+      const char *vc = env->GetStringUTFChars(v, nullptr);
+      if (kc && vc && std::string(kc).find("Cookie") != std::string::npos) setcookies->append(vc).append("\n");
+      if (kc) env->ReleaseStringUTFChars(k, kc);
+      if (vc) env->ReleaseStringUTFChars(v, vc);
+    }
+  }
+  jmethodID getIS = hcCls ? env->GetMethodID(hcCls, "getInputStream", "()Ljava/io/InputStream;") : nullptr;
+  jobject is = getIS ? env->CallObjectMethod(conn, getIS) : nullptr;
+  if (!is) {
+    env->ExceptionClear();
+    jmethodID getES = hcCls ? env->GetMethodID(hcCls, "getErrorStream", "()Ljava/io/InputStream;") : nullptr;
+    is = getES ? env->CallObjectMethod(conn, getES) : nullptr;
+  }
+  jmethodID gcl = hcCls ? env->GetMethodID(hcCls, "getContentLength", "()I") : nullptr;
+  int cl = gcl ? env->CallIntMethod(conn, gcl) : -99;
+  flog("http diag: is=%p contentLen=%d", (void *)is, cl);
+  if (is) {
+    jclass isCls = env->FindClass("java/io/InputStream");
+    jmethodID readM = isCls ? env->GetMethodID(isCls, "read", "([B)I") : nullptr;
+    flog("http diag: isCls=%p readM=%p", (void *)isCls, (void *)readM);
+    jbyteArray jbuf = env->NewByteArray(8192);
+    std::string tmp(8192, '\0');
+    int firstN = -99;
+    while (readM) {
+      jint n = env->CallIntMethod(is, readM, jbuf);
+      if (firstN == -99) { firstN = (int)n; flog("http diag: first read n=%d exc=%d", (int)n, (int)env->ExceptionCheck()); }
+      if (n <= 0 || env->ExceptionCheck()) { env->ExceptionClear(); break; }
+      env->GetByteArrayRegion(jbuf, 0, n, (jbyte *)&tmp[0]);
+      out.append(tmp.data(), (size_t)n);
+      if (out.size() > 2 * 1024 * 1024) break;
+    }
+  }
+  flog("http: POST %s rc=%d bodylen=%zu paramlen=%zu resp=%.120s", url.c_str(), rc, out.size(), body.size(), out.c_str());
+  done();
+  return out;
+}
+
+// eapi 请求头（设备信息 JSON）
+static std::string eapi_header_json() {
+  static const char *b62 = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  auto rnd = [&](int n) { std::string s; for (int i = 0; i < n; ++i) s += b62[rand() % 62]; return s; };
+  std::string nuid = rnd(32);
+  std::string dev = rnd(16);
+  std::string wnm = rnd(6) + "." + std::to_string((long long)time(nullptr) * 1000) + ".01.0";
+  std::string cookie;
+  { std::lock_guard<std::mutex> lk(g_login_mu); cookie = g_cookie; }
+  std::string mu, csrf;
+  auto fp = cookie.find("MUSIC_U=");
+  if (fp != std::string::npos) { size_t e2 = cookie.find(';', fp); mu = cookie.substr(fp + 8, (e2 == std::string::npos ? cookie.size() : e2) - (fp + 8)); }
+  auto cp = cookie.find("__csrf=");
+  if (cp != std::string::npos) { size_t e2 = cookie.find(';', cp); csrf = cookie.substr(cp + 7, (e2 == std::string::npos ? cookie.size() : e2) - (cp + 7)); }
+  std::string j = "{";
+  j += "\"os\":\"ios\",\"appver\":\"9.0.90\",\"osver\":\"16.2\",\"deviceId\":\"" + dev + "\"";
+  j += ",\"requestId\":\"" + std::to_string((long long)time(nullptr) * 1000 + rand() % 1000) + "_" + rnd(8) + "\"";
+  j += ",\"channel\":\"netease\",\"_ntes_nuid\":\"" + nuid + "\"";
+  j += ",\"WNMCID\":\"" + wnm + "\",\"WEVNSM\":\"1.0.0\"";
+  j += ",\"MUSIC_U\":\"" + mu + "\",\"__csrf\":\"" + csrf + "\"";
+  j += ",\"__remember_me\":\"true\",\"ntes_kaola_ad\":\"1\"}";
+  return j;
+}
+
+static const char *kEapiKey = "e82ckenh8dichen8";
+static const char *kMusicUA = "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)";
+
+static std::string eapi_call(const char *apiPath, const std::string &jsonBody, std::string *setcookies) {
+  const std::string form = eapi_params(apiPath, jsonBody, kEapiKey);
+  std::string slice;
+  {
+    std::string p = apiPath;
+    if (p.rfind("/api/", 0) == 0) slice = p.substr(5);
+    else slice = p;
+  }
+  std::string url = std::string("https://interface.music.163.com/eapi/") + slice;
+  std::string cookie;
+  { std::lock_guard<std::mutex> lk(g_login_mu); cookie = g_cookie; }
+  return http_post_form(url, form, kMusicUA, cookie, "https://music.163.com/", setcookies);
+}
+
+static void weblogin_from_setcookies(const std::string &setc, const std::string &body) {
+  std::string jar;
+  auto add_cookie = [&](const std::string &name) {
+    auto p = setc.find(name + "=");
+    if (p == std::string::npos) return;
+    size_t e = setc.find(';', p);
+    if (!jar.empty()) jar += "; ";
+    jar += setc.substr(p, (e == std::string::npos ? setc.size() : e) - p);
+  };
+  add_cookie("MUSIC_U");
+  add_cookie("__csrf");
+  { std::lock_guard<std::mutex> lk(g_login_mu); g_cookie = jar; }
+  save_cookie();
+  g_login_state.store(3);
+  flog("bod: login success cookie=%zu bytes body=%.200s", jar.size(), body.c_str());
+}
+
+void login_bodian_start() {
+  if (g_login_busy.exchange(true)) return;
+  g_login_state.store(1);
+  std::thread([] {
+    const std::string hdr = eapi_header_json();
+    std::string sc;
+    std::string resp = eapi_call("/api/login/qrcode/unikey",
+                                 std::string("{\"type\":1,\"header\":") + hdr + "}", &sc);
+    flog("eapilogin: unikey resp=%.260s", resp.c_str());
+    std::string key = json_str_field(resp, "unikey");
+    if (key.empty()) { g_login_state.store(4); g_login_busy.store(false); return; }
+    {
+      std::lock_guard<std::mutex> lk(g_login_mu);
+      g_qr_payload = "https://music.163.com/login?codekey=" + key;
+    }
+    build_qr();
+    flog("eapilogin: key=%s", key.c_str());
+    for (int i = 0; i < 120; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+      std::string sc2;
+      std::string body = std::string("{\"key\":\"") + key + "\",\"type\":1,\"header\":" + hdr + "}";
+      std::string r2 = eapi_call("/api/login/qrcode/client/login", body, &sc2);
+      const int code = json_int_field(r2, "code");
+      if (i % 4 == 0) flog("eapilogin: poll code=%d body=%.120s", code, r2.c_str());
+      if (code == 801) { g_login_state.store(1); continue; }
+      if (code == 802) { g_login_state.store(2); continue; }
+      if (code == 800) { g_login_state.store(4); flog("eapilogin: expired"); g_login_busy.store(false); return; }
+      if (code == 803) {
+        std::string cookie = json_str_field(r2, "cookie");
+        if (cookie.empty() && sc2.find("MUSIC_U=") != std::string::npos) {
+          size_t p = sc2.find("MUSIC_U=");
+          size_t e = sc2.find(';', p);
+          cookie = sc2.substr(p, (e == std::string::npos ? sc2.size() : e) - p);
+        }
+        if (cookie.empty()) { flog("eapilogin: 803 but no cookie"); g_login_state.store(4); g_login_busy.store(false); return; }
+        { std::lock_guard<std::mutex> lk(g_login_mu); g_cookie = cookie; }
+        save_cookie();
+        g_login_state.store(3);
+        flog("eapilogin: SUCCESS cookie=%zu bytes", cookie.size());
+        g_login_busy.store(false);
+        return;
+      }
+      if (code == 8821) { flog("eapilogin: risk 8821"); g_login_state.store(4); g_login_busy.store(false); return; }
+    }
+    g_login_busy.store(false);
+  }).detach();
+}
+
+void nm_open(JNIEnv *env) {
+  if (g_nm_page == 2) g_nm_page = 0;   // 网易云入口已关闭
+  // 原生点击方案不可用（启动器悬浮层截走触摸），保持手动判定
+  // if (!g_nm_native_touch.load() && env) nm_setup_native_touch(env);
+  if (!env || g_nm_on.load()) return;
+  if (!g_overlay_activity) { flog("nmenu: no activity"); return; }
+  if (g_phys_w.load() <= 0) { query_display_size(env); }
+  g_nm_pw = g_phys_w.load() > 0 ? g_phys_w.load() : 2400;
+  g_nm_ph = g_phys_h.load() > 0 ? g_phys_h.load() : 1200;
+  const int pw = g_nm_pw, ph = g_nm_ph;
+  const int cardW = pw * 3 / 4, cardH = ph * 3 / 4;
+  const int cx = (pw - cardW) / 2, cy = (ph - cardH) / 2;
+  g_nm_card_x = cx; g_nm_card_y = cy; g_nm_card_w = cardW; g_nm_card_h = cardH;
+
+  jclass flCls = env->FindClass("android/widget/FrameLayout");
+  jmethodID flCtor = flCls ? env->GetMethodID(flCls, "<init>", "(Landroid/content/Context;)V") : nullptr;
+  jobject root = flCtor ? env->NewObject(flCls, flCtor, g_overlay_activity) : nullptr;
+  if (!root) { env->ExceptionClear(); flog("nmenu: no root"); return; }
+
+  { std::lock_guard<std::mutex> lk(g_nm_mu); g_nm_btns.clear(); }
+  // 卡片背景
+  jobject card = nm_text(env, g_overlay_activity, "", 1.0f, 0);
+  {
+    jclass vc = env->FindClass("android/view/View");
+    jmethodID setBg = vc ? env->GetMethodID(vc, "setBackgroundColor", "(I)V") : nullptr;
+    if (setBg && card) env->CallVoidMethod(card, setBg, 0xC01A1C1Fu);
+  }
+  nm_add_view(env, root, card, cx, cy, cardW, cardH);
+
+  const int P = 26;
+  // 标题
+  jobject title = nm_text(env, g_overlay_activity, "DANGO MUSIC", 44, 0xFF7FE7FF);
+  nm_add_view(env, root, title, cx + P, cy + P, cardW - P * 2, 60);
+  const int topY = cy + P + 76;
+  const int sideW = 300, sideX = cx + P;
+  const int contentX = sideX + sideW + 26;
+  const int contentW = cardW - (contentX - cx) - P;
+
+  // 左侧分类
+  static const char *cats[4] = {"播放", "歌词", "本地", "关于"};
+  static const int catPage[4] = {0, 1, 3, 4};   // 网易云(2) 入口已关闭
+  const int catH = 84, catGap = 14;
+  for (int i = 0; i < 4; ++i) {
+    const int by = topY + i * (catH + catGap);
+    jobject b = nm_button(env, root, g_overlay_activity, 60 + i, sideX, by, sideW, catH, cats[i], 32);
+    if (catPage[i] == g_nm_page) {
+      jclass tvCls = env->FindClass("android/widget/TextView");
+      jmethodID setC = tvCls ? env->GetMethodID(tvCls, "setTextColor", "(I)V") : nullptr;
+      if (setC && b) env->CallVoidMethod(b, setC, (jint)0xFF7FE7FF);
+    }
+  }
+  // 左下关闭
+  nm_button(env, root, g_overlay_activity, 4, sideX, cy + cardH - P - 84, sideW, 84, "✕ 关闭菜单", 30);
+
+  int y = topY;
+  const int bh = 92, gap = 18;
+  auto row2 = [&](int id1, const char *l1, int id2, const char *l2) {
+    int w = (contentW - 20) / 2;
+    nm_button(env, root, g_overlay_activity, id1, contentX, y, w, bh, l1, 32);
+    nm_button(env, root, g_overlay_activity, id2, contentX + w + 20, y, w, bh, l2, 32);
+    y += bh + gap;
+  };
+  char buf[96];
+  if (g_nm_page == 0) {
+    {
+      std::string nowTitle = get_now_title();
+      jobject nt = nm_text(env, g_overlay_activity,
+                           nowTitle.empty() ? "当前没有播放" : nowTitle.c_str(), 30, 0xFFEDEDED);
+      nm_add_view(env, root, nt, contentX, y, contentW, 54);
+      y += 54 + 12;
+    }
+    row2(1, (!g_audio_started.load() || g_paused.load()) ? "▶ 播放" : "⏸ 暂停", 2, "⏮ 上一首");
+    row2(3, "⏭ 下一首", 7, g_lyrics_on.load() ? "歌词：开" : "歌词：关");
+    row2(5, "🔉 音量 -", 6, "🔊 音量 +");
+    // EQ / 水下 / 立体声均已被系统拒绝或移出 UI，不再创建音频特效
+    {
+      const int bw5 = (contentW - 2 * 14) / 3;
+      static const char *pm[3] = {"列表循环", "单曲循环", "随机播放"};
+      for (int i = 0; i < 3; ++i)
+        nm_button(env, root, g_overlay_activity, 97 + i, contentX + (bw5 + 14) * i, y, bw5, 70, pm[i], 26);
+      y += 70 + 10;
+      const int bw6 = (contentW - 2 * 14) / 3;
+      nm_button(env, root, g_overlay_activity, 100, contentX, y, bw6, 70, "同步 -0.1s", 24);
+      char sybuf[48];
+      snprintf(sybuf, sizeof(sybuf), "同步 %+.1fs", (double)g_lyric_sync_ms.load() / 1000.0);
+      nm_button(env, root, g_overlay_activity, 101, contentX + bw6 + 14, y, bw6, 70, sybuf, 24);
+      nm_button(env, root, g_overlay_activity, 102, contentX + (bw6 + 14) * 2, y, bw6, 70, "同步 +0.1s", 24);
+      y += 70 + 10;
+      static const char *ps[3] = {"位置 近", "位置 标准", "位置 远"};
+      for (int i = 0; i < 3; ++i)
+        nm_button(env, root, g_overlay_activity, 105 + i, contentX + (bw5 + 14) * i, y, bw5, 70, ps[i], 26);
+      y += 70 + 10;
+      static const char *gl[2] = {"辉光 标准", "辉光 强"};
+      const int gw = (contentW - 14) / 2;
+      for (int i = 0; i < 2; ++i)
+        nm_button(env, root, g_overlay_activity, 108 + i, contentX + (gw + 14) * i, y, gw, 70, gl[i], 26);
+    }
+  } else if (g_nm_page == 1) {
+    // 紧凑布局：所有行显式推进 y，避免重叠
+    row2(8, g_lyric_random.load() ? "模式：随机" : "模式：常驻", 30, g_show_trans.load() ? "翻译副行 开" : "翻译副行 关");
+    nm_button(env, root, g_overlay_activity, 58, contentX, y, contentW, 72,
+              g_wrap_enabled.load() ? "长句换行 开" : "长句换行 关", 26);
+    y += 72 + 12;
+    {
+      jobject lbl1 = nm_text(env, g_overlay_activity, "歌词样式", 24, 0xFFB9B9B9);
+      nm_add_view(env, root, lbl1, contentX, y, contentW, 30); y += 34;
+      const int cw3 = (contentW - 3 * 14) / 4;
+      for (int i = 0; i < 7; ++i) {
+        const int col = i % 4, row = i / 4;
+        nm_button(env, root, g_overlay_activity, 10 + i, contentX + (cw3 + 14) * col,
+                  y + row * 72, cw3, 66, nm_style_name(i), 24);
+      }
+      y += 72 * 2 + 10;
+    }
+    {
+      jobject lbl2 = nm_text(env, g_overlay_activity, "主题色", 24, 0xFFB9B9B9);
+      nm_add_view(env, root, lbl2, contentX, y, contentW, 30); y += 34;
+      const int cw4 = (contentW - 3 * 14) / 4;
+      for (int i = 0; i < 7; ++i) {
+        const int col = i % 4, row = i / 4;
+        nm_button(env, root, g_overlay_activity, 20 + i, contentX + (cw4 + 14) * col,
+                  y + row * 72, cw4, 66, nm_theme_name(i), 24);
+      }
+      y += 72 * 2 + 10;
+    }
+    {
+      static const char *spNames[3] = {"间距 紧凑", "间距 标准", "间距 宽松"};
+      const int sw2 = (contentW - 2 * 14) / 3;
+      for (int i = 0; i < 3; ++i)
+        nm_button(env, root, g_overlay_activity, 86 + i, contentX + (sw2 + 14) * i, y, sw2, 68, spNames[i], 24);
+      y += 68 + 10;
+    }
+    {
+      static const char *lgNames[3] = {"停留 短", "停留 标准", "停留 长"};
+      const int lw = (contentW - 2 * 14) / 3;
+      for (int i = 0; i < 3; ++i)
+        nm_button(env, root, g_overlay_activity, 92 + i, contentX + (lw + 14) * i, y, lw, 68, lgNames[i], 24);
+      y += 68 + 10;
+    }
+    {
+      const int sw = (contentW - 2 * 14) / 3;
+      nm_button(env, root, g_overlay_activity, 40, contentX, y, sw, 68, "字号 -", 26);
+      snprintf(buf, sizeof(buf), "字号 %d%%", g_lyric_scale.load());
+      nm_button(env, root, g_overlay_activity, 41, contentX + sw + 14, y, sw, 68, buf, 26);
+      nm_button(env, root, g_overlay_activity, 42, contentX + (sw + 14) * 2, y, sw, 68, "字号 +", 26);
+      y += 68 + 10;
+    }
+    {
+      const int sw = (contentW - 2 * 14) / 3;
+      nm_button(env, root, g_overlay_activity, 110, contentX, y, sw, 68, "提前 -", 26);
+      snprintf(buf, sizeof(buf), "提前 %dms", g_line_lead.load());
+      nm_button(env, root, g_overlay_activity, 111, contentX + sw + 14, y, sw, 68, buf, 26);
+      nm_button(env, root, g_overlay_activity, 112, contentX + (sw + 14) * 2, y, sw, 68, "提前 +", 26);
+    }
+  } else if (g_nm_page == 2) {
+    const char *statusLabel = "未登录";
+    switch (g_login_state.load()) {
+      case 1: statusLabel = "等待扫码"; break;
+      case 2: statusLabel = "已扫码，待确认"; break;
+      case 3: statusLabel = "已登录"; break;
+      case 4: statusLabel = "已过期/失败"; break;
+      default: break;
+    }
+    row2(50, "扫码登录", 51, statusLabel);
+    row2(52, "退出登录", 53, "刷新状态");
+    row2(56, "导入Cookie文件", 57, "刷新状态");
+    jobject tip = nm_text(env, g_overlay_activity, "登录后可同步歌单、我喜欢", 26, 0xFFB9B9B9);
+    nm_add_view(env, root, tip, contentX, y, contentW, 60);
+  } else if (g_nm_page == 3) {
+    if (g_local_tracks.empty()) { auto_import_music(); extract_zips_in_music_dir(); scan_local_music(); }
+    {
+      char lblbuf[128];
+      snprintf(lblbuf, sizeof(lblbuf), "共 %zu 首 · 第 %d 页（data/music）",
+               g_local_tracks.size(), g_local_page + 1);
+      jobject lbl = nm_text(env, g_overlay_activity, lblbuf, 24, 0xFFB9B9B9);
+      nm_add_view(env, root, lbl, contentX, y, contentW, 44); y += 52;
+    }
+    const int bw = (contentW - 16) / 2;
+    const int start = g_local_page * 10;
+    for (int i = 0; i < 10; ++i) {
+      const int idx = start + i;
+      if (idx >= (int)g_local_tracks.size()) break;
+      int col = i % 2, rowi = i / 2;
+      std::string nm = g_local_tracks[(size_t)idx].first;
+      { size_t dot = nm.rfind('.'); if (dot != std::string::npos && dot > 0) nm = nm.substr(0, dot); }
+      // 列表只显示歌名（隐藏“歌手 -”前缀）
+      {
+        size_t sepN = nm.rfind(" - ");
+        if (sepN != std::string::npos) nm = nm.substr(sepN + 3);
+      }
+      if (nm.size() > 26) nm = nm.substr(0, 26) + "…";
+      if (g_local_delete_mode.load() && g_local_pending.load() == idx) nm = "⚠ " + nm;
+      {
+        const int bid = (i < 8) ? (70 + i) : (79 + (i - 8));
+        nm_button(env, root, g_overlay_activity, bid, contentX + col * (bw + 16), y + rowi * 96, bw, 84, nm.c_str(), 22);
+      }
+    }
+    {
+      const int bw3 = (contentW - 2 * 16) / 3;
+      const int by3 = y + 5 * 96 + 6;
+      nm_button(env, root, g_overlay_activity, 78, contentX, by3, bw3, 80, "重新扫描", 26);
+      nm_button(env, root, g_overlay_activity, 90, contentX + bw3 + 16, by3, bw3, 80, "上一页", 26);
+      nm_button(env, root, g_overlay_activity, 91, contentX + (bw3 + 16) * 2, by3, bw3, 80, "下一页", 26);
+      // 导入按钮已移除（系统选择器回调会崩溃）
+      nm_button(env, root, g_overlay_activity, 121, contentX, by3 + 96, contentW, 84,
+                "📋 复制音乐文件夹路径", 26);
+      {
+        std::string delLabel = "删除模式：关";
+        if (g_local_delete_mode.load()) {
+          delLabel = (g_local_pending.load() >= 0) ? "再点同一首确认删除" : "删除模式：开（点歌名选中）";
+        }
+        nm_button(env, root, g_overlay_activity, 96, contentX, by3 + 192, contentW, 80, delLabel.c_str(), 26);
+      }
+    }
+  } else {
+    int sw = (contentW - 2 * 16) / 3;
+    nm_button(env, root, g_overlay_activity, 43, contentX, y, sw, 84, "球 -", 30);
+    snprintf(buf, sizeof(buf), "球 %d%%", g_ball_scale.load());
+    nm_button(env, root, g_overlay_activity, 44, contentX + sw + 16, y, sw, 84, buf, 30);
+    nm_button(env, root, g_overlay_activity, 45, contentX + (sw + 16) * 2, y, sw, 84, "球 +", 30);
+    y += 84 + 20;
+    jobject ver = nm_text(env, g_overlay_activity, (std::string("DangoMusic v") + kDangoVer + " · 基岩版原生重写").c_str(), 24, 0xFF8C8C8C);
+    nm_add_view(env, root, ver, contentX, y, contentW, 50);
+    y += 60;
+    {
+      std::string nowTitle = get_now_title();
+      jobject tl = nm_text(env, g_overlay_activity, nowTitle.empty() ? "当前没有播放" : nowTitle.c_str(), 28, 0xFFEDEDED);
+      nm_add_view(env, root, tl, contentX, y, contentW, 44);
+      y += 50;
+    }
+  }
+
+  // 窗口
+  jclass wmpCls = env->FindClass("android/view/WindowManager$LayoutParams");
+  jmethodID wmpCtor = wmpCls ? env->GetMethodID(wmpCls, "<init>", "(IIIII)V") : nullptr;
+  const int menuFlags = g_nm_native_touch.load() ? (16 | 0x100) : (8 | 16 | 0x100);
+  jobject wmp = wmpCtor ? env->NewObject(wmpCls, wmpCtor, -1, -1, 1000, menuFlags, -3) : nullptr;
+  if (!wmp) { env->ExceptionClear(); flog("nmenu: no wmp"); return; }
+  jclass ctxCls = env->FindClass("android/content/Context");
+  jmethodID gss = ctxCls ? env->GetMethodID(ctxCls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;") : nullptr;
+  jobject wm = gss ? env->CallObjectMethod(g_overlay_activity, gss, env->NewStringUTF("window")) : nullptr;
+  jclass wmCls = env->FindClass("android/view/WindowManager");
+  jclass vgCls = env->FindClass("android/view/ViewGroup");
+  jmethodID addWm = wmCls ? env->GetMethodID(wmCls, "addView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V") : nullptr;
+  if (!wm || !addWm) { env->ExceptionClear(); flog("nmenu: no wm"); return; }
+  if (g_nm_native_touch.load()) {
+    // 根视图可点：拦截按钮外的触摸（不掉给游戏）
+    jclass vc3 = env->FindClass("android/view/View");
+    jmethodID setClick3 = vc3 ? env->GetMethodID(vc3, "setClickable", "(Z)V") : nullptr;
+    jmethodID setL3 = vc3 ? env->GetMethodID(vc3, "setOnClickListener", "(Landroid/view/View$OnClickListener;)V") : nullptr;
+    if (setClick3) env->CallVoidMethod(root, setClick3, JNI_TRUE);
+    if (setL3 && g_tap_listener) env->CallVoidMethod(root, setL3, g_tap_listener);
+    // 球区域热点：点球关闭菜单
+    jclass vCls5 = env->FindClass("android/view/View");
+    jmethodID vCtor5 = vCls5 ? env->GetMethodID(vCls5, "<init>", "(Landroid/content/Context;)V") : nullptr;
+    jobject spot = (vCtor5 && g_overlay_activity) ? env->NewObject(vCls5, vCtor5, g_overlay_activity) : nullptr;
+    if (spot) {
+      jmethodID setBg5 = vCls5 ? env->GetMethodID(vCls5, "setBackgroundColor", "(I)V") : nullptr;
+      if (setBg5) env->CallVoidMethod(spot, setBg5, 0);
+      jmethodID setId5 = vCls5 ? env->GetMethodID(vCls5, "setId", "(I)V") : nullptr;
+      if (setId5) env->CallVoidMethod(spot, setId5, (jint)-2);
+      if (setClick3) env->CallVoidMethod(spot, setClick3, JNI_TRUE);
+      if (setL3 && g_tap_listener) env->CallVoidMethod(spot, setL3, g_tap_listener);
+      const float bx5 = g_ball_x.load(), by5 = g_ball_y.load();
+      nm_add_view(env, root, spot, (int)(bx5 - g_overlay_w * 0.7f), (int)(by5 - g_overlay_w * 0.7f),
+                  (int)(g_overlay_w * 1.4f), (int)(g_overlay_w * 1.4f));
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+  }
+  env->CallVoidMethod(wm, addWm, root, wmp);
+  if (env->ExceptionCheck()) { jni_log_exception(env, "nmenu addView"); return; }
+  g_nm_root = env->NewGlobalRef(root);
+  g_nm_wm = env->NewGlobalRef(wm);
+  g_nm_wmp = env->NewGlobalRef(wmp);
+  g_nm_on.store(true);
+  g_menu_open.store(true);
+  g_menu_soft.store(false);
+  nm_update(env);   // 打开时刷新一次所有按钮状态/高亮
+  flog("nmenu1155: page=%d opened (%dx%d card %dx%d)", g_nm_page, pw, ph, cardW, cardH);
+}
+
+void nm_close(JNIEnv *env) {
+  if (!g_nm_on.load()) return;
+  g_nm_on.store(false);
+  g_menu_open.store(false);
+  if (env && g_nm_wm && g_nm_root) {
+    jclass wmCls = env->FindClass("android/view/WindowManager");
+    jclass vgCls = env->FindClass("android/view/ViewGroup");
+    jmethodID rm = wmCls ? env->GetMethodID(wmCls, "removeView", "(Landroid/view/View;)V") : nullptr;
+    if (rm) env->CallVoidMethod(g_nm_wm, rm, g_nm_root);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_nm_mu);
+    for (auto &b : g_nm_btns) if (b.tvGlobal && env) env->DeleteGlobalRef(b.tvGlobal);
+    g_nm_btns.clear();
+  }
+  nm_qr_hide(env);
+  nm_web_login_close(env);
+  g_nm_root = nullptr; g_nm_wm = nullptr; g_nm_wmp = nullptr;
+  flog("nmenu: closed");
+}
+
+static void nm_set_text(JNIEnv *env, jobject tv, const char *s, jint color) {
+  if (!env || !tv) return;
+  jclass tvCls = env->FindClass("android/widget/TextView");
+  jmethodID setT = tvCls ? env->GetMethodID(tvCls, "setText", "(Ljava/lang/CharSequence;)V") : nullptr;
+  jmethodID setC = tvCls ? env->GetMethodID(tvCls, "setTextColor", "(I)V") : nullptr;
+  if (setT) env->CallVoidMethod(tv, setT, env->NewStringUTF(s));
+  if (setC) env->CallVoidMethod(tv, setC, color);
+  if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
+std::string jni_http_get(const std::string &url);
+std::vector<unsigned char> jni_http_get_bytes(const std::string &url);
+
+void request_cover(long long song_id) {
+  (void)song_id;
+  return;   // 专辑封面功能已移除
+  if (song_id <= 0) return;
+  if (g_cover_id.load() == song_id && !g_cover_busy.load()) return;
+  if (g_cover_busy.exchange(true)) {
+    g_cover_pending.store(song_id);   // 正在下载：记下最新请求，完成后自动补拉
+    return;
+  }
+  g_cover_id.store(song_id);
+  {
+    // 换歌先清掉旧封面，避免显示上一首的图
+    std::lock_guard<std::mutex> lk(g_cover_mu);
+    g_cover_png.clear();
+  }
+  std::thread([song_id] {
+    std::string js = jni_http_get("https://music.163.com/api/song/detail?ids=[" +
+                                  std::to_string(song_id) + "]");
+    std::string pic = json_str_field(js, "picUrl");
+    flog("cover: id=%lld pic=%s", song_id, pic.c_str());
+    if (!pic.empty() && pic.rfind("http", 0) == 0) {
+      auto bytes = jni_http_get_bytes(pic);
+      if (bytes.size() > 1024) {
+        std::lock_guard<std::mutex> lk(g_cover_mu);
+        g_cover_png = std::move(bytes);
+        flog("cover: loaded %zu bytes", g_cover_png.size());
+      }
+    }
+    g_cover_busy.store(false);
+    const long long pend = g_cover_pending.exchange(0);
+    if (pend > 0 && pend != g_cover_id.load()) request_cover(pend);
+  }).detach();
+}
+
+void sync_load() {
+  std::lock_guard<std::mutex> lk(g_sync_mu);
+  g_sync_map.clear();
+  FILE *f = fopen((g_data_dir + "/lyric_sync.txt").c_str(), "rb");
+  if (!f) return;
+  char line[512];
+  while (fgets(line, sizeof(line), f)) {
+    std::string s(line);
+    const size_t eq = s.find('=');
+    if (eq == std::string::npos) continue;
+    std::string k = s.substr(0, eq);
+    while (!k.empty() && (k.back() == '\n' || k.back() == '\r')) k.pop_back();
+    if (k.empty()) continue;
+    g_sync_map[k] = atoi(s.c_str() + eq + 1);
+  }
+  fclose(f);
+  flog("sync: loaded %zu song offsets", g_sync_map.size());
+}
+
+void sync_save() {
+  std::map<std::string,int> copy;
+  { std::lock_guard<std::mutex> lk(g_sync_mu); copy = g_sync_map; }
+  FILE *f = fopen((g_data_dir + "/lyric_sync.txt").c_str(), "wb");
+  if (!f) return;
+  for (auto &kv : copy) fprintf(f, "%s=%d\n", kv.first.c_str(), kv.second);
+  fclose(f);
+}
+
+void sync_set_song(const std::string &key) {
+  int v = 0;
+  {
+    std::lock_guard<std::mutex> lk(g_sync_mu);
+    g_cur_song_key = key;
+    auto it = g_sync_map.find(key);
+    if (it != g_sync_map.end()) v = it->second;
+  }
+  g_lyric_sync_ms.store(v);
+  flog("sync: song='%s' offset=%d", key.c_str(), v);
+}
+
+void set_notice(const std::string &t) {
+  // 系统 Toast（比菜单内嵌提示明显）
+  if (g_vm && g_overlay_activity) {
+    JNIEnv *e = nullptr;
+    if (g_vm->GetEnv((void **)&e, JNI_VERSION_1_6) == JNI_OK) {
+      jclass tcls = e->FindClass("android/widget/Toast");
+      jmethodID mk = tcls ? e->GetStaticMethodID(tcls, "makeText",
+            "(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;") : nullptr;
+      if (mk) {
+        jstring js = e->NewStringUTF(t.c_str());
+        jobject toast = e->CallStaticObjectMethod(tcls, mk, g_overlay_activity, js, (jint)0);
+        if (toast) {
+          jmethodID show = e->GetMethodID(tcls, "show", "()V");
+          if (show) e->CallVoidMethod(toast, show);
+          jmethodID rel = e->GetMethodID(tcls, "cancel", "()V");
+          (void)rel;
+        }
+      }
+      if (e->ExceptionCheck()) e->ExceptionClear();
+    }
+  }
+  { std::lock_guard<std::mutex> lk(g_notice_mu); g_notice_text = t; }
+  const long long nowms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  g_notice_until.store((int)(nowms + 1200));
+  flog("notice: %s", t.c_str());
+}
+
+void nm_update(JNIEnv *env) {
+  if (!env) return;
+  if (g_nm_on.load()) {
+    if (g_login_state.load() == 1) nm_qr_show(env);
+    else nm_qr_hide(env);
+  }
+  std::lock_guard<std::mutex> lk(g_nm_mu);
+  for (auto &b : g_nm_btns) {
+    if (!b.tvGlobal) continue;
+    char buf[96];
+    jint col = 0xFFEDEDED;
+    switch (b.id) {
+      case 1: nm_set_text(env, b.tvGlobal, (!g_audio_started.load() || g_paused.load()) ? "▶ 播放" : "⏸ 暂停", col); break;
+      case 7: nm_set_text(env, b.tvGlobal, g_lyrics_on.load() ? "歌词：开" : "歌词：关", col); break;
+      case 8: nm_set_text(env, b.tvGlobal, g_lyric_random.load() ? "模式：随机" : "模式：常驻", col); break;
+      case 30: nm_set_text(env, b.tvGlobal, g_show_trans.load() ? "翻译副行 开" : "翻译副行 关", col); break;
+      case 58: nm_set_text(env, b.tvGlobal, g_wrap_enabled.load() ? "长句换行 开" : "长句换行 关", col); break;
+      case 96: nm_set_text(env, b.tvGlobal, g_local_delete_mode.load() ? "删除模式：开（点歌名删除）" : "删除模式：关", col); break;
+      case 85: nm_set_text(env, b.tvGlobal, g_underwater_fx.load() ? "水下音效 开（手动）" : "水下音效 关（手动）", col); break;
+      case 97: case 98: case 99: {
+        static const char *pm2[3] = {"列表循环", "单曲循环", "随机播放"};
+        nm_set_text(env, b.tvGlobal, pm2[b.id - 97],
+                    (g_play_mode.load() == b.id - 97) ? 0xFF7FE7FF : 0xFFEDEDED);
+        break;
+      }
+      case 101: {
+        char sy2[48];
+        snprintf(sy2, sizeof(sy2), "同步 %+.1fs", (double)g_lyric_sync_ms.load() / 1000.0);
+        nm_set_text(env, b.tvGlobal, sy2, g_lyric_sync_ms.load() != 0 ? 0xFF7FE7FF : 0xFFEDEDED);
+        break;
+      }
+      case 105: case 106: case 107: {
+        static const char *ps2[3] = {"位置 近", "位置 标准", "位置 远"};
+        nm_set_text(env, b.tvGlobal, ps2[b.id - 105],
+                    (g_lyric_pos.load() == b.id - 105) ? 0xFF7FE7FF : 0xFFEDEDED);
+        break;
+      }
+      case 108: case 109:
+        nm_set_text(env, b.tvGlobal, b.id == 109 ? "辉光 强" : "辉光 标准",
+                    (g_glow_strong.load() == (b.id == 109)) ? 0xFF7FE7FF : 0xFFEDEDED);
+        break;
+      case 92: case 93: case 94:
+        nm_set_text(env, b.tvGlobal,
+          (const char *[]){"停留 短", "停留 标准", "停留 长"}[b.id - 92],
+          (g_lyric_linger.load() == b.id - 92) ? 0xFF7FE7FF : 0xFFEDEDED);
+        break;
+    case 86: case 87: case 88:
+        nm_set_text(env, b.tvGlobal,
+          (const char *[]){"间距 紧凑", "间距 标准", "间距 宽松"}[b.id - 86],
+          (g_lyric_spacing.load() == b.id - 86) ? 0xFF7FE7FF : 0xFFEDEDED);
+        break;
+      case 41: snprintf(buf, sizeof(buf), "字号 %d%%", g_lyric_scale.load()); nm_set_text(env, b.tvGlobal, buf, col); break;
+      case 81: case 82: case 83: case 84:
+        nm_set_text(env, b.tvGlobal,
+          (const char *[]){"EQ 关", "EQ 低音", "EQ 流行", "EQ 人声"}[b.id - 81],
+          (g_eq_preset.load() == b.id - 81) ? 0xFF7FE7FF : 0xFFEDEDED);
+        break;
+      case 44: snprintf(buf, sizeof(buf), "球 %d%%", g_ball_scale.load()); nm_set_text(env, b.tvGlobal, buf, col); break;
+      case 111: snprintf(buf, sizeof(buf), "提前 %dms", g_line_lead.load()); nm_set_text(env, b.tvGlobal, buf, col); break;
+      default:
+        if (b.id >= 10 && b.id <= 16) nm_set_text(env, b.tvGlobal, nm_style_name(b.id - 10), (g_lyric_style.load() == b.id - 10) ? 0xFF7FE7FF : 0xFFEDEDED);
+        else if (b.id >= 20 && b.id <= 26) nm_set_text(env, b.tvGlobal, nm_theme_name(b.id - 20), (g_lyric_theme.load() == b.id - 20) ? 0xFF7FE7FF : 0xFFEDEDED);
+        break;
+    }
+  }
+}
+
+void nm_selfheal(JNIEnv *env) {
+  if (!g_nm_on.load() || !g_nm_root || !env) return;
+  jclass vc = env->FindClass("android/view/View");
+  jmethodID att = vc ? env->GetMethodID(vc, "isAttachedToWindow", "()Z") : nullptr;
+  bool ok = att ? (env->CallBooleanMethod(g_nm_root, att) == JNI_TRUE) : true;
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  if (ok) return;
+  flog("nmenu: window lost -> rebuild");
+  g_nm_on.store(false);
+  g_menu_open.store(false);
+  if (g_nm_wm && g_nm_root) {
+    jclass wmCls = env->FindClass("android/view/WindowManager");
+    jmethodID rm = wmCls ? env->GetMethodID(wmCls, "removeView", "(Landroid/view/View;)V") : nullptr;
+    if (rm) env->CallVoidMethod(g_nm_wm, rm, g_nm_root);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+  }
+  g_nm_root = nullptr; g_nm_wm = nullptr; g_nm_wmp = nullptr;
+  { std::lock_guard<std::mutex> lk(g_nm_mu); g_nm_btns.clear(); }
+}
+
+int nm_hit_test(float x, float y) {
+  std::lock_guard<std::mutex> lk(g_nm_mu);
+  // 1) 精确命中（不含扩展）
+  for (auto &b : g_nm_btns)
+    if (x >= b.x - 6 && x <= b.x + b.w + 6 && y >= b.y - 12 && y <= b.y + b.h + 12) return b.id;
+  // 2) 右侧扩展 12px：修复“点按钮靠右处会点到下一个”的偏移问题
+  //    （只对没被任何按钮覆盖的点生效，所以不会抢隔壁按钮左侧的位置）
+  for (auto &b : g_nm_btns)
+    if (x >= b.x && x <= b.x + b.w + 16 && y >= b.y && y <= b.y + b.h) return b.id;
+  // 3) 宽松：按钮中心附近
+  float best = 1e18f;
+  int bestId = 0;
+  for (auto &b : g_nm_btns) {
+    const float cx = (float)b.x + b.w * 0.5f, cy = (float)b.y + b.h * 0.5f;
+    const float dx = std::fabs(x - cx), dy = std::fabs(y - cy);
+    if (dx > b.w * 0.25f || dy > b.h * 0.5f) continue;
+    const float d = dx * dx + dy * dy;
+    if (d < best) { best = d; bestId = b.id; }
+  }
+  return bestId;
+}
+
+void nm_tap(JNIEnv *env, float x, float y) {
+  int hit = nm_hit_test(x, y);
+  if (hit == 0) {
+    std::lock_guard<std::mutex> lk(g_nm_mu);
+    flog("nmenu: no hit at (%.0f,%.0f) (btns=%zu)", x, y, g_nm_btns.size());
+  } else {
+    std::lock_guard<std::mutex> lk(g_nm_mu);
+    for (auto &b : g_nm_btns) {
+      if (b.id == hit) {
+        flog("nmenu: tap id=%d at (%.0f,%.0f) rect=[%d..%d, %d..%d]", hit, x, y,
+             b.x, b.x + b.w, b.y, b.y + b.h);
+        break;
+      }
+    }
+  }
+  if (!hit) {
+    if (x < g_nm_card_x || x > g_nm_card_x + g_nm_card_w || y < g_nm_card_y || y > g_nm_card_y + g_nm_card_h) {
+      flog("nmenu: tap outside card (ignored)");
+    }
+    return;
+  }
+  flog("nmenu: tap id=%d", hit);
+  switch (hit) {
+    case 70: case 71: case 72: case 73: case 74: case 75: case 76: case 77: case 79: case 80: {
+      int li = (hit <= 77) ? (hit - 70) : (hit == 79 ? 8 : 9);
+      const int startIdx = g_local_page * 10;
+      const int idx = startIdx + li;
+      if (idx >= (int)g_local_tracks.size()) break;
+      if (g_local_delete_mode.load()) {
+        if (g_local_pending.load() != idx) {
+          g_local_pending.store(idx);
+          nm_close(env); nm_open(env);
+          return;
+        }
+        const std::string p2 = g_local_tracks[(size_t)idx].second;
+        g_local_pending.store(-1);
+        if (std::remove(p2.c_str()) == 0) {
+          flog("local: deleted %s", p2.c_str());
+          scan_local_music();
+          while (g_local_page > 0 && g_local_page * 10 >= (int)g_local_tracks.size()) --g_local_page;
+        } else {
+          flog("local: delete failed %s", p2.c_str());
+        }
+        nm_close(env); nm_open(env);
+        return;
+      }
+      play_local_track(idx);
+      nm_close(env); nm_open(env);
+      return;
+    }
+    case 78: g_local_page = 0; auto_import_music(); extract_zips_in_music_dir(); scan_local_music(); g_local_pending.store(-1); nm_close(env); nm_open(env); return;
+    case 96: g_local_delete_mode.store(!g_local_delete_mode.load()); g_local_pending.store(-1); nm_close(env); nm_open(env); return;
+    case 95: break;
+    case 90: if (g_local_page > 0) --g_local_page; g_local_pending.store(-1); nm_close(env); nm_open(env); return;
+    case 91: if ((g_local_page + 1) * 10 < (int)g_local_tracks.size()) ++g_local_page; g_local_pending.store(-1); nm_close(env); nm_open(env); return;
+    case 60: case 61: case 62: case 63: {
+      static const int catPage2[4] = {0, 1, 3, 4};
+      g_nm_page = catPage2[hit - 60];
+      nm_close(env);
+      nm_open(env);
+      return;
+    }
+    case 53:
+      if (login_from_webview_cookie(env)) { nm_web_login_close(env); }
+      nm_update(env);
+      break;
+    case 56: {
+      std::string paths[] = {"/sdcard/Download/DSH-Go/dango-cookie.txt", g_data_dir + "/cookie_import.txt"};
+      std::string text;
+      for (auto &p : paths) { std::FILE *f = fopen(p.c_str(), "rb"); if (!f) continue; char b[8192]; size_t n = fread(b,1,sizeof(b)-1,f); fclose(f); if (n>0){ b[n]=0; text=b; break; } }
+      auto pos = text.find("MUSIC_U=");
+      if (pos == std::string::npos) { flog("cookieimport: no MUSIC_U in files"); break; }
+      std::string cookie = text.substr(pos);
+      // 去掉换行/首尾空白
+      while (!cookie.empty() && (cookie.back()==10 || cookie.back()==13 || cookie.back()==32 || cookie.back()==9)) cookie.pop_back();
+      { std::lock_guard<std::mutex> lk(g_login_mu); g_cookie = cookie; }
+      save_cookie();
+      g_login_state.store(3);
+      flog("cookieimport: success, %zu bytes", cookie.size());
+      break;
+    }
+    case 54: nm_web_login_open(env); break;
+    case 55: nm_web_login_close(env); break;
+    case 1: on_play_pause({}, 0, 0.0f); break;
+    case 2: case 3: {
+      const int dir = (hit == 2) ? -1 : 1;
+      const int lc = g_local_cur.load();
+      if (lc >= 0 && !g_local_tracks.empty()) {
+        const int n = (int)g_local_tracks.size();
+        int nx = (lc + dir + n) % n;
+        flog("local: %s -> idx=%d", dir < 0 ? "prev" : "next", nx);
+        play_local_track(nx);
+        nm_close(env); nm_open(env);
+        return;
+      }
+      if (hit == 2) g_switch_req.store((g_song_idx.load() + kSongCount - 1) % kSongCount);
+      else g_switch_req.store((g_song_idx.load() + 1) % kSongCount);
+      break;
+    }
+    case 4: nm_close(env); return;
+    case 5: g_volume.store(std::max(0, g_volume.load() - 10)); break;
+    case 6: g_volume.store(std::min(100, g_volume.load() + 10)); break;
+    case 7: on_toggle_lyrics({}, 0, 0.0f); break;
+    case 8: g_lyric_random.store(!g_lyric_random.load()); break;
+    case 30: g_show_trans.store(!g_show_trans.load()); break;
+    case 32: break;
+    case 58: g_wrap_enabled.store(!g_wrap_enabled.load()); break;
+    case 110: g_line_lead.store(std::max(0, g_line_lead.load() - 100)); flog("lead: %d", g_line_lead.load()); break;
+    case 111: g_line_lead.store(260); flog("lead: reset"); break;
+    case 112: g_line_lead.store(std::min(1000, g_line_lead.load() + 100)); flog("lead: %d", g_line_lead.load()); break;
+    case 121: {
+      JNIEnv *e2 = nullptr;
+      if (g_vm) g_vm->GetEnv((void **)&e2, JNI_VERSION_1_6);
+      if (e2 && g_overlay_activity) {
+        const std::string path = g_data_dir + "/music";
+        jclass ctxCls = e2->FindClass("android/content/Context");
+        jmethodID getSvc = ctxCls ? e2->GetMethodID(ctxCls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;") : nullptr;
+        jstring svcName = e2->NewStringUTF("clipboard");
+        jobject cm = getSvc ? e2->CallObjectMethod(g_overlay_activity, getSvc, svcName) : nullptr;
+        if (cm) {
+          jclass cmCls = e2->FindClass("android/content/ClipboardManager");
+          jmethodID setText = cmCls ? e2->GetMethodID(cmCls, "setText", "(Ljava/lang/CharSequence;)V") : nullptr;
+          if (setText) {
+            jstring js = e2->NewStringUTF(path.c_str());
+            e2->CallVoidMethod(cm, setText, js);
+            set_notice("音乐目录路径已复制到剪贴板");
+            flog("clipboard: %s", path.c_str());
+          }
+        }
+        if (e2->ExceptionCheck()) e2->ExceptionClear();
+      }
+      break;
+    }
+    case 40: g_lyric_scale.store(std::max(50, g_lyric_scale.load() - 10)); break;
+    case 41: break;
+    case 42: g_lyric_scale.store(std::min(200, g_lyric_scale.load() + 10)); break;
+    case 43: {
+      g_ball_scale.store(std::max(60, g_ball_scale.load() - 10));
+      g_overlay_w = 144.0f * (float)g_ball_scale.load() / 100.0f;
+      extern void overlay_resize(JNIEnv *env);
+      overlay_resize(env);
+      break;
+    }
+    case 44: break;
+    case 45: {
+      g_ball_scale.store(std::min(180, g_ball_scale.load() + 10));
+      g_overlay_w = 144.0f * (float)g_ball_scale.load() / 100.0f;
+      extern void overlay_resize(JNIEnv *env);
+      overlay_resize(env);
+      break;
+    }
+    case 92: case 93: case 94:
+      g_lyric_linger.store(hit - 92);
+      flog("lyric linger -> %d", hit - 92);
+      break;
+    case 97: case 98: case 99: g_play_mode.store(hit - 97); break;
+    case 100: case 101: case 102: {
+      int v = g_lyric_sync_ms.load();
+      if (hit == 100) v -= 100;
+      else if (hit == 102) v += 100;
+      else v = 0;
+      if (v < -10000) v = -10000;
+      if (v > 10000) v = 10000;
+      g_lyric_sync_ms.store(v);
+      {
+        std::lock_guard<std::mutex> lk(g_sync_mu);
+        if (!g_cur_song_key.empty()) g_sync_map[g_cur_song_key] = v;
+      }
+      sync_save();
+      flog("sync: %d ms (saved for '%s')", v, g_cur_song_key.c_str());
+      break;
+    }
+    case 105: case 106: case 107: g_lyric_pos.store(hit - 105); break;
+    case 108: case 109: g_glow_strong.store(hit == 109); break;
+    case 86: case 87: case 88:
+      g_lyric_spacing.store(hit - 86);
+      flog("lyric spacing -> %d", hit - 86);
+      break;
+    case 85: {
+      g_underwater_fx.store(!g_underwater_fx.load());
+      JNIEnv *e5 = env ? env : ui_env();
+      if (e5) apply_eq(e5);
+      flog("uw fx -> %d", (int)g_underwater_fx.load());
+      break;
+    }
+    case 81: case 82: case 83: case 84: {
+      g_eq_preset.store(hit - 81);
+      JNIEnv *e4 = env ? env : ui_env();
+      if (e4) apply_eq(e4);
+      flog("eq: preset set %d", hit - 81);
+      break;
+    }
+    case 50:
+      std::thread([] { login_bodian_start(); }).detach();
+      flog("nmenu: bodian login start (bg)");
+      break;
+    case 51:
+      nm_update(env);
+      break;
+    case 52: {
+      { std::lock_guard<std::mutex> lk(g_login_mu); g_cookie.clear(); }
+      remove((g_data_dir + "/cookies.txt").c_str());
+      g_login_state.store(0);
+      break;
+    }
+    default:
+      if (hit >= 10 && hit <= 16) {
+        g_lyric_style.store(hit - 10);
+        g_preview_until.store(0);
+      } else if (hit >= 20 && hit <= 26) {
+        g_lyric_theme.store(hit - 20);
+        g_preview_until.store(0);
+      }
+      break;
+  }
+  nm_update(env);
+}
+
+void toggle_menu() {
+  static std::atomic<long long> last_click_ms{0};
+  const long long now = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  if (now - last_click_ms.load() < 400) return;
+  last_click_ms.store(now);
+  JNIEnv *env = ui_env();
+  if (!env) return;
+  if (g_nm_on.load()) nm_close(env);
+  else nm_open(env);
+}
+
+void on_toggle_ball(std::string_view, int, float) { toggle_menu(); }
+
+void on_close_menu(std::string_view, int, float) {
+  g_menu_open.store(false);
+  pl::modmenu::unregisterButton("dango.play");
+  pl::modmenu::unregisterButton("dango.lyrics");
+  pl::modmenu::unregisterButton("dango.close");
+  flog("ball: menu closed by close button");
+}
+
+bool add_icon_button(const char *id, const char *label, const char *svg,
+                     void (*cb)(std::string_view, int, float)) {
+  pl::modmenu::ButtonInfo bi{};
+  std::memset(&bi, 0, sizeof(bi));
+  putString(bi.buttonId, id);
+  putString(bi.moduleId, g_module_id);
+  putString(bi.displayName, label);
+  putString(bi.modId, "DangoProbe");
+  putString(bi.label, label);
+  bi.behavior = 0;
+  bi.defaultVisible = 1;
+  bi.stylePreset = 1;              // Accent：去掉键帽方框，做成圆球风格
+  bi.normalBgColor = 0x00000000;
+  bi.activeBgColor = 0x662F9E7F;
+  bi.textColor = 0xFFFFFFFF;
+  bi.activeTextColor = 0xFFFFFFFF;
+  bi.widthScale = 1.6f;
+  bi.heightScale = 1.6f;
+  bi.iconFormat = 3;               // Svg
+  bi.hideLabelWhenIconPresent = 1;
+  auto *vec = reinterpret_cast<std::vector<unsigned char> *>(bi.iconData);
+  new (vec) std::vector<unsigned char>((const unsigned char *)svg,
+                                       (const unsigned char *)svg + std::strlen(svg));
+  auto *vec2 = reinterpret_cast<std::vector<unsigned char> *>(bi.activeIconData);
+  new (vec2) std::vector<unsigned char>();
+  bi.onEvent = cb;
+  const bool ok = pl::modmenu::registerButton(bi);
+  flog("button %s -> %d", id, (int)ok);
+  return ok;
+}
+
+void register_menu_buttons(bool open) {
+  if (!open) {
+    pl::modmenu::unregisterButton("dango.play");
+    pl::modmenu::unregisterButton("dango.lyrics");
+    pl::modmenu::unregisterButton("dango.close");
+    return;
+  }
+  add_icon_button("dango.play", "Pause", g_paused.load() ? kSvgPlay : kSvgPause, on_play_pause);
+  add_icon_button("dango.lyrics", "Lyrics", kSvgLyrics, on_toggle_lyrics);
+  add_icon_button("dango.close", "Close", kSvgClose, on_close_menu);
+}
+
+void register_ball_button() {
+  add_icon_button("dango.ball", "Dango", kSvgBall, on_toggle_ball);
+}
+
+void on_toggle_lyrics(std::string_view, int, float) {
+  g_lyrics_on.store(!g_lyrics_on.load());
+  flog("button: lyrics %s", g_lyrics_on.load() ? "on" : "off");
+}
+
+std::atomic<float> g_btn_x{0}, g_btn_y{0}, g_btn_w{0}, g_btn_h{0};
+
+// ---- 悬浮球 + 图标菜单（用加载器按钮实现） --------------------------------
+const char *kSvgBall =
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>"
+    "<defs><radialGradient id='g' cx='35%' cy='30%' r='75%'>"
+    "<stop offset='0%' stop-color='#8FF0FF'/><stop offset='55%' stop-color='#2F9E7F'/>"
+    "<stop offset='100%' stop-color='#123A32'/></radialGradient></defs>"
+    "<circle cx='32' cy='32' r='29' fill='url(#g)' stroke='#0B1F1B' stroke-width='3'/>"
+    "<path d='M38 18v20a8 8 0 1 1-4-6.9V22l-12 3v14a8 8 0 1 1-4-6.9V22z' fill='#E9FFFB' opacity='0.92'/>"
+    "</svg>";
+const char *kSvgPlay =
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>"
+    "<circle cx='32' cy='32' r='28' fill='#20332E' stroke='#7FE7FF' stroke-width='3'/>"
+    "<path d='M26 20l20 12-20 12z' fill='#7FE7FF'/></svg>";
+const char *kSvgPause =
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>"
+    "<circle cx='32' cy='32' r='28' fill='#20332E' stroke='#FFD166' stroke-width='3'/>"
+    "<rect x='22' y='20' width='7' height='24' rx='2' fill='#FFD166'/>"
+    "<rect x='35' y='20' width='7' height='24' rx='2' fill='#FFD166'/></svg>";
+const char *kSvgLyrics =
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>"
+    "<circle cx='32' cy='32' r='28' fill='#20332E' stroke='#9AE6B4' stroke-width='3'/>"
+    "<path d='M18 24h28M18 32h20M18 40h24' stroke='#9AE6B4' stroke-width='4' stroke-linecap='round'/></svg>";
+const char *kSvgClose =
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>"
+    "<circle cx='32' cy='32' r='28' fill='#33202A' stroke='#FF7B9C' stroke-width='3'/>"
+    "<path d='M24 24l16 16M40 24L24 40' stroke='#FF7B9C' stroke-width='5' stroke-linecap='round'/></svg>";
+
+void on_play_pause(std::string_view, int, float) {
+  if (!g_audio_started.load()) {
+    // 若当前指向的本地文件已不存在（被删除/换目录），不要播旧文件
+    if (!g_local_audio_path.empty() && access(g_local_audio_path.c_str(), R_OK) != 0) {
+      g_local_audio_path.clear();
+      g_stream_mode.store(true);
+      flog("play: local path gone -> stream mode");
+    }
+    if (g_local_audio_path.empty() && !g_local_tracks.empty()) {
+      const int idx0 = (g_local_cur.load() >= 0 && g_local_cur.load() < (int)g_local_tracks.size())
+                       ? g_local_cur.load() : 0;
+      play_local_track(idx0);
+      return;
+    }
+    g_audio_cmd.store(2);   // 启动播放
+    g_paused.store(false);
+    g_paused_js.store(false);
+    extern std::atomic<bool> g_audio_thread_alive;
+    if (!g_audio_thread_alive.exchange(true)) {
+      std::thread(audio_thread).detach();
+    }
+    flog("button: start");
+    return;
+  }
+  const bool paused = g_paused.load();
+  g_audio_cmd.store(paused ? 2 : 1);
+  g_paused.store(!paused);
+  flog("button: %s", paused ? "resume" : "pause");
+}
+
+bool on_touch(const pl::input::TouchEvent &ev) {
+  static int logged = 0;
+  if (logged < 5) { flog("touch action=%d id=%d x=%.1f y=%.1f", ev.action, ev.pointerId, ev.x, ev.y); ++logged; }
+  const float bx = g_btn_x.load(), by = g_btn_y.load();
+  const float bw = g_btn_w.load(), bh = g_btn_h.load();
+  if (bw <= 0) return false;
+  if (ev.action == 0 && ev.x >= bx && ev.x <= bx + bw && ev.y >= by && ev.y <= by + bh) {
+    on_play_pause({}, 0, 0.0f);
+    return true;
+  }
+  return false;
+}
+
+// ---- 网络（JNI java.net.URL） ----------------------------------------------
+
+
+extern std::string g_jar;
+
+std::vector<unsigned char> jni_http_get_bytes(const std::string &url) {
+  std::vector<unsigned char> out;
+  if (!g_vm) return out;
+  JNIEnv *env = nullptr;
+  bool attached = false;
+  jint rc = g_vm->GetEnv((void **)&env, JNI_VERSION_1_6);
+  if (rc == JNI_EDETACHED) {
+    if (g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return out;
+    attached = true;
+  } else if (rc != JNI_OK) return out;
+  auto done = [&]() { if (attached) g_vm->DetachCurrentThread(); };
+  jclass urlCls = env->FindClass("java/net/URL");
+  if (!urlCls) { env->ExceptionClear(); done(); return out; }
+  jmethodID ctor = env->GetMethodID(urlCls, "<init>", "(Ljava/lang/String;)V");
+  jobject u = env->NewObject(urlCls, ctor, env->NewStringUTF(url.c_str()));
+  if (!u || env->ExceptionCheck()) { env->ExceptionClear(); done(); return out; }
+  jmethodID openM = env->GetMethodID(urlCls, "openConnection", "()Ljava/net/URLConnection;");
+  jobject conn = env->CallObjectMethod(u, openM);
+  if (!conn || env->ExceptionCheck()) { env->ExceptionClear(); done(); return out; }
+  jclass connCls = env->FindClass("java/net/URLConnection");
+  jmethodID setH = env->GetMethodID(connCls, "setRequestProperty", "(Ljava/lang/String;Ljava/lang/String;)V");
+  if (setH) {
+    env->CallVoidMethod(conn, setH, env->NewStringUTF("User-Agent"),
+                        env->NewStringUTF("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36"));
+    env->CallVoidMethod(conn, setH, env->NewStringUTF("Referer"), env->NewStringUTF("https://music.163.com/"));
+  }
+  jmethodID getIS = env->GetMethodID(connCls, "getInputStream", "()Ljava/io/InputStream;");
+  jobject is = env->CallObjectMethod(conn, getIS);
+  if (!is || env->ExceptionCheck()) { env->ExceptionClear(); done(); return out; }
+  jclass isCls = env->FindClass("java/io/InputStream");
+  jmethodID readM = env->GetMethodID(isCls, "read", "([B)I");
+  jbyteArray jbuf = env->NewByteArray(16384);
+  std::string tmp(16384, '\0');
+  for (;;) {
+    jint n = env->CallIntMethod(is, readM, jbuf);
+    if (env->ExceptionCheck()) { env->ExceptionClear(); break; }
+    if (n <= 0) break;
+    env->GetByteArrayRegion(jbuf, 0, n, (jbyte *)&tmp[0]);
+    out.insert(out.end(), tmp.begin(), tmp.begin() + n);
+  }
+  jmethodID closeM = env->GetMethodID(isCls, "close", "()V");
+  if (closeM) env->CallVoidMethod(is, closeM);
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  done();
+  return out;
+}
+
+std::string jni_http_get(const std::string &url) {
+  std::string out;
+  if (!g_vm) return out;
+  JNIEnv *env = nullptr;
+  bool attached = false;
+  jint rc = g_vm->GetEnv((void **)&env, JNI_VERSION_1_6);
+  if (rc == JNI_EDETACHED) {
+    if (g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return out;
+    attached = true;
+  } else if (rc != JNI_OK) {
+    return out;
+  }
+  auto done = [&]() { if (attached) g_vm->DetachCurrentThread(); };
+  jclass urlCls = env->FindClass("java/net/URL");
+  if (!urlCls) { env->ExceptionClear(); done(); return out; }
+  jmethodID ctor = env->GetMethodID(urlCls, "<init>", "(Ljava/lang/String;)V");
+  jobject u = env->NewObject(urlCls, ctor, env->NewStringUTF(url.c_str()));
+  if (!u || env->ExceptionCheck()) { env->ExceptionClear(); done(); return out; }
+  jmethodID openM = env->GetMethodID(urlCls, "openConnection", "()Ljava/net/URLConnection;");
+  jobject conn = env->CallObjectMethod(u, openM);
+  if (!conn || env->ExceptionCheck()) { env->ExceptionClear(); done(); return out; }
+  jclass connCls = env->FindClass("java/net/URLConnection");
+  jmethodID setH = env->GetMethodID(connCls, "setRequestProperty", "(Ljava/lang/String;Ljava/lang/String;)V");
+  env->CallVoidMethod(conn, setH, env->NewStringUTF("User-Agent"),
+                      env->NewStringUTF("Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"));
+  env->CallVoidMethod(conn, setH, env->NewStringUTF("Accept"), env->NewStringUTF("*/*"));
+  env->CallVoidMethod(conn, setH, env->NewStringUTF("Accept-Language"), env->NewStringUTF("zh-CN,zh;q=0.9"));
+  env->CallVoidMethod(conn, setH, env->NewStringUTF("Referer"), env->NewStringUTF("https://music.163.com/"));
+  if (!g_jar.empty()) env->CallVoidMethod(conn, setH, env->NewStringUTF("Cookie"), env->NewStringUTF(g_jar.c_str()));
+  env->CallVoidMethod(conn, setH, env->NewStringUTF("Referer"), env->NewStringUTF("https://music.163.com/"));
+  {
+    std::lock_guard<std::mutex> lk(g_login_mu);
+    if (!g_cookie.empty()) env->CallVoidMethod(conn, setH, env->NewStringUTF("Cookie"), env->NewStringUTF(g_cookie.c_str()));
+  }
+  jmethodID getIS = env->GetMethodID(connCls, "getInputStream", "()Ljava/io/InputStream;");
+  jobject is = env->CallObjectMethod(conn, getIS);
+  if (!is || env->ExceptionCheck()) { env->ExceptionClear(); done(); return out; }
+  jclass isCls = env->FindClass("java/io/InputStream");
+  jmethodID readM = env->GetMethodID(isCls, "read", "([B)I");
+  jbyteArray jbuf = env->NewByteArray(8192);
+  std::string tmp(8192, '\0');
+  for (;;) {
+    jint n = env->CallIntMethod(is, readM, jbuf);
+    if (env->ExceptionCheck()) { env->ExceptionClear(); break; }
+    if (n <= 0) break;
+    env->GetByteArrayRegion(jbuf, 0, n, (jbyte *)&tmp[0]);
+    out.append(tmp.data(), (size_t)n);
+    if (out.size() > 4 * 1024 * 1024) break;
+  }
+  done();
+  return out;
+}
+
+std::string jni_http_get_h(const std::string &url, std::string *header_dump) {
+  std::string out;
+  if (!g_vm) return out;
+  JNIEnv *env = nullptr;
+  bool attached = false;
+  jint rc = g_vm->GetEnv((void **)&env, JNI_VERSION_1_6);
+  if (rc == JNI_EDETACHED) {
+    if (g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return out;
+    attached = true;
+  } else if (rc != JNI_OK) {
+    return out;
+  }
+  auto done = [&]() { if (attached) g_vm->DetachCurrentThread(); };
+  jclass urlCls = env->FindClass("java/net/URL");
+  if (!urlCls) { env->ExceptionClear(); done(); return out; }
+  jmethodID ctor = env->GetMethodID(urlCls, "<init>", "(Ljava/lang/String;)V");
+  jobject u = env->NewObject(urlCls, ctor, env->NewStringUTF(url.c_str()));
+  if (!u || env->ExceptionCheck()) { env->ExceptionClear(); done(); return out; }
+  jmethodID openM = env->GetMethodID(urlCls, "openConnection", "()Ljava/net/URLConnection;");
+  jobject conn = env->CallObjectMethod(u, openM);
+  if (!conn || env->ExceptionCheck()) { env->ExceptionClear(); done(); return out; }
+  jclass connCls = env->FindClass("java/net/URLConnection");
+  jmethodID setH = env->GetMethodID(connCls, "setRequestProperty", "(Ljava/lang/String;Ljava/lang/String;)V");
+  env->CallVoidMethod(conn, setH, env->NewStringUTF("User-Agent"),
+                      env->NewStringUTF("Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"));
+  env->CallVoidMethod(conn, setH, env->NewStringUTF("Accept"), env->NewStringUTF("*/*"));
+  env->CallVoidMethod(conn, setH, env->NewStringUTF("Accept-Language"), env->NewStringUTF("zh-CN,zh;q=0.9"));
+  env->CallVoidMethod(conn, setH, env->NewStringUTF("Referer"), env->NewStringUTF("https://music.163.com/"));
+  if (!g_jar.empty()) env->CallVoidMethod(conn, setH, env->NewStringUTF("Cookie"), env->NewStringUTF(g_jar.c_str()));
+  env->CallVoidMethod(conn, setH, env->NewStringUTF("Referer"), env->NewStringUTF("https://music.163.com/"));
+  {
+    std::lock_guard<std::mutex> lk(g_login_mu);
+    if (!g_cookie.empty()) env->CallVoidMethod(conn, setH, env->NewStringUTF("Cookie"), env->NewStringUTF(g_cookie.c_str()));
+  }
+  jmethodID getIS = env->GetMethodID(connCls, "getInputStream", "()Ljava/io/InputStream;");
+  jobject is = env->CallObjectMethod(conn, getIS);
+  if (!is || env->ExceptionCheck()) { env->ExceptionClear(); done(); return out; }
+  // 读取响应头（Set-Cookie）
+  if (header_dump) {
+    jclass hcCls = env->FindClass("java/net/HttpURLConnection");
+    jmethodID gfk = env->GetMethodID(hcCls, "getHeaderFieldKey", "(I)Ljava/lang/String;");
+    jmethodID gfv = env->GetMethodID(hcCls, "getHeaderField", "(I)Ljava/lang/String;");
+    for (int i = 0; gfk && gfv && i < 64; ++i) {
+      jstring k = (jstring)env->CallObjectMethod(conn, gfk, i);
+      jstring v = (jstring)env->CallObjectMethod(conn, gfv, i);
+      if (!k || !v) { if (env->ExceptionCheck()) env->ExceptionClear(); continue; }
+      const char *kc = env->GetStringUTFChars(k, nullptr);
+      const char *vc = env->GetStringUTFChars(v, nullptr);
+      if (kc && vc) {
+        std::string key(kc), val(vc);
+        if (key.find("Cookie") != std::string::npos || key.find("cookie") != std::string::npos) {
+          header_dump->append(key).append(": ").append(val).append("\n");
+        }
+      }
+      if (kc) env->ReleaseStringUTFChars(k, kc);
+      if (vc) env->ReleaseStringUTFChars(v, vc);
+      env->DeleteLocalRef(k); env->DeleteLocalRef(v);
+    }
+  }
+  jclass isCls = env->FindClass("java/io/InputStream");
+  jmethodID readM = env->GetMethodID(isCls, "read", "([B)I");
+  jbyteArray jbuf = env->NewByteArray(8192);
+  std::string tmp(8192, '\0');
+  for (;;) {
+    jint n = env->CallIntMethod(is, readM, jbuf);
+    if (env->ExceptionCheck()) { env->ExceptionClear(); break; }
+    if (n <= 0) break;
+    env->GetByteArrayRegion(jbuf, 0, n, (jbyte *)&tmp[0]);
+    out.append(tmp.data(), (size_t)n);
+    if (out.size() > 4 * 1024 * 1024) break;
+  }
+  done();
+  return out;
+}
+
+std::string json_unescape(const std::string &s) {
+  std::string o;
+  o.reserve(s.size());
+  for (size_t i = 0; i < s.size(); ++i) {
+    char c = s[i];
+    if (c == '\\' && i + 1 < s.size()) {
+      char n = s[++i];
+      if (n == 'n') o += '\n';
+      else if (n == 'r') o += '\r';
+      else if (n == 't') o += '\t';
+      else if (n == '"' || n == '\\' || n == '/') o += n;
+      else if (n == 'u' && i + 4 < s.size()) { i += 4; o += '?'; }
+      else o += n;
+    } else {
+      o += c;
+    }
+  }
+  return o;
+}
+
+// ---- 逐字歌词（YRC）：固定数组，渲染线程只读，无锁无分配 ----
+constexpr int kMaxYrcChars = 12000;
+constexpr int kMaxYrcLines = 2048;
+struct YrcLineInfo { int lineStart = 0; int off = 0; int cnt = 0; };
+static int g_yrc_lineCnt = 0;
+static int g_yrc_charCnt = 0;
+static int32_t g_yrc_cs[kMaxYrcChars];   // 每字开始(ms)
+static int32_t g_yrc_cd[kMaxYrcChars];   // 每字时长(ms)
+static YrcLineInfo g_yrc_li[kMaxYrcLines];
+static std::atomic<int> g_yrc_ready{0};
+
+
+std::string fetch_netease_lyric(long long id, std::string *trans_out) {
+  const std::string url = "https://music.163.com/api/song/lyric?id=" + std::to_string(id) +
+                          "&lv=-1&kv=-1&tv=-1&yv=-1&ytv=-1";
+  std::string js = jni_http_get(url);
+  if (js.empty()) { flog("net: lyric fetch failed"); return {}; }
+  auto p = js.find("\"lyric\":\"");
+  if (p == std::string::npos) { flog("net: lyric field missing (%zu bytes)", js.size()); return {}; }
+  p += 9;
+  std::string raw;
+  for (size_t i = p; i < js.size(); ++i) {
+    char c = js[i];
+    if (c == '\\' && i + 1 < js.size()) { raw += c; raw += js[++i]; continue; }
+    if (c == '"') break;
+    raw += c;
+  }
+  std::string txt = json_unescape(raw);
+  flog("net: lyric %zu chars", txt.size());
+  {
+    auto yp = js.find("\"yrc\"");
+    if (yp != std::string::npos) {
+      auto lp2 = js.find("\"lyric\":\"", yp);
+      if (lp2 != std::string::npos) {
+        lp2 += 9;
+        std::string yr;
+        for (size_t i = lp2; i < js.size(); ++i) {
+          char c = js[i];
+          if (c == '\\' && i + 1 < js.size()) { yr += c; yr += js[++i]; continue; }
+          if (c == '"') break;
+          yr += c;
+        }
+        std::string ytext = json_unescape(yr);
+        if (ytext.size() > 32) {
+          g_yrc_ready.store(0);
+          int lineCnt = 0, charCnt = 0;
+          size_t ypos = 0;
+          while (ypos < ytext.size() && lineCnt < kMaxYrcLines) {
+            size_t ynl = ytext.find('\n', ypos);
+            std::string ys = (ynl == std::string::npos) ? ytext.substr(ypos) : ytext.substr(ypos, ynl - ypos);
+            ypos = (ynl == std::string::npos) ? ytext.size() : ynl + 1;
+            while (!ys.empty() && (ys.back() == '\r' || ys.back() == ' ')) ys.pop_back();
+            if (ys.size() < 6 || ys[0] != '[') continue;
+            const size_t yrb = ys.find(']');
+            if (yrb == std::string::npos) continue;
+            int yls = 0;
+            if (sscanf(ys.c_str() + 1, "%d", &yls) != 1) continue;
+            const int yoff = charCnt;
+            size_t yi = yrb + 1;
+            while (yi < ys.size() && charCnt < kMaxYrcChars) {
+              if (ys[yi] != '(') { ++yi; continue; }
+              const size_t yre = ys.find(')', yi);
+              if (yre == std::string::npos) break;
+              int ywt = 0, ywd = 0;
+              if (sscanf(ys.c_str() + yi + 1, "%d,%d", &ywt, &ywd) >= 1) {
+                size_t yj = yre + 1;
+                int ynch = 0;
+                for (; yj < ys.size() && ys[yj] != '('; ++yj)
+                  if (((unsigned char)ys[yj] & 0xC0) != 0x80) ++ynch;
+                if (ynch > 0) {
+                  const float yper = std::fmax(1.0f, (float)ywd / (float)ynch);
+                  for (int yk = 0; yk < ynch && charCnt < kMaxYrcChars; ++yk) {
+                    g_yrc_cs[charCnt] = ywt + (int)(yper * (float)yk);
+                    g_yrc_cd[charCnt] = (int)yper;
+                    ++charCnt;
+                  }
+                }
+                yi = yj;
+              } else yi = yre + 1;
+            }
+            if (charCnt > yoff) {
+              g_yrc_li[lineCnt].lineStart = yls;
+              g_yrc_li[lineCnt].off = yoff;
+              g_yrc_li[lineCnt].cnt = charCnt - yoff;
+              ++lineCnt;
+            }
+          }
+          g_yrc_lineCnt = lineCnt;
+          g_yrc_charCnt = charCnt;
+          g_yrc_ready.store(lineCnt > 0 ? 1 : 0);
+          flog("yrc: %d lines, %d chars", lineCnt, charCnt);
+        }
+      }
+    }
+  }
+  if (trans_out) {
+    trans_out->clear();
+    auto tp = js.find("\"tlyric\"");
+    if (tp != std::string::npos) {
+      auto lp = js.find("\"lyric\":\"", tp);
+      if (lp != std::string::npos) {
+        lp += 9;
+        std::string traw;
+        for (size_t i = lp; i < js.size(); ++i) {
+          char c = js[i];
+          if (c == '\\' && i + 1 < js.size()) { traw += c; traw += js[++i]; continue; }
+          if (c == '"') break;
+          traw += c;
+        }
+        *trans_out = json_unescape(traw);
+        flog("net: translation %zu chars", trans_out->size());
+      }
+    }
+  }
+  return txt;
+}
+
+#include "qrcodegen.h"
+
+// ---- 网易云扫码登录 --------------------------------------------------------
+std::atomic<int> g_login_state{0};   // 0 未登录 1 等待扫码 2 已扫描待确认 3 已登录 4 过期/失败
+std::atomic<bool> g_login_busy{false};
+std::mutex g_login_mu;
+std::string g_cookie, g_nick, g_qr_payload;
+std::string g_jar;   // 登录流程 cookie（NMTID 等）
+std::string g_qr_matrix;
+int g_qr_size = 0;
+
+std::string json_str_field(const std::string &js, const std::string &key) {
+  const std::string pat = "\"" + key + "\":\"";
+  auto p = js.find(pat);
+  if (p == std::string::npos) return {};
+  p += pat.size();
+  std::string raw;
+  for (size_t i = p; i < js.size(); ++i) {
+    char c = js[i];
+    if (c == '\\' && i + 1 < js.size()) { raw += c; raw += js[++i]; continue; }
+    if (c == '"') break;
+    raw += c;
+  }
+  return json_unescape(raw);
+}
+
+int json_int_field(const std::string &js, const std::string &key) {
+  const std::string pat = "\"" + key + "\":";
+  auto p = js.find(pat);
+  if (p == std::string::npos) return -1;
+  p += pat.size();
+  int v = 0;
+  while (p < js.size() && (js[p] < '0' || js[p] > '9')) { if (js[p] == '-') break; ++p; }
+  bool neg = false;
+  if (p < js.size() && js[p] == '-') { neg = true; ++p; }
+  while (p < js.size() && js[p] >= '0' && js[p] <= '9') { v = v * 10 + (js[p] - '0'); ++p; }
+  return neg ? -v : v;
+}
+
+long long json_ll_field(const std::string &js, const std::string &key) {
+  const std::string pat = "\"" + key + "\":";
+  auto p = js.find(pat);
+  if (p == std::string::npos) return -1;
+  p += pat.size();
+  long long v = 0;
+  while (p < js.size() && (js[p] < '0' || js[p] > '9')) { if (js[p] == '-') break; ++p; }
+  bool neg = false;
+  if (p < js.size() && js[p] == '-') { neg = true; ++p; }
+  while (p < js.size() && js[p] >= '0' && js[p] <= '9') { v = v * 10 + (js[p] - '0'); ++p; }
+  return neg ? -v : v;
+}
+
+void save_cookie() {
+  std::lock_guard<std::mutex> lk(g_login_mu);
+  FILE *f = fopen((g_data_dir + "/cookies.txt").c_str(), "wb");
+  if (f) { fwrite(g_cookie.data(), 1, g_cookie.size(), f); fclose(f); }
+}
+
+void build_qr() {
+  static std::string last;
+  std::string payload;
+  {
+    std::lock_guard<std::mutex> lk(g_login_mu);
+    payload = g_qr_payload;
+  }
+  if (payload.empty() || payload == last) return;
+  uint8_t temp[qrcodegen_BUFFER_LEN_MAX];
+  uint8_t qr[qrcodegen_BUFFER_LEN_MAX];
+  if (!qrcodegen_encodeText(payload.c_str(), temp, qr, qrcodegen_Ecc_LOW, 1, 10,
+                            qrcodegen_Mask_AUTO, true))
+    return;
+  const int size = qrcodegen_getSize(qr);
+  std::string mat;
+  mat.reserve((size_t)size * size);
+  for (int y = 0; y < size; ++y)
+    for (int x = 0; x < size; ++x) mat += qrcodegen_getModule(qr, x, y) ? '1' : '0';
+  std::lock_guard<std::mutex> lk(g_login_mu);
+  g_qr_matrix = std::move(mat);
+  g_qr_size = size;
+  last = payload;
+  flog("login: qr built %dx%d", size, size);
+}
+
+void login_poll_thread(std::string unikey) {
+  for (int i = 0; i < 180 && g_running.load(); ++i) {
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    std::string hdrs;
+    std::string js = jni_http_get_h("https://music.163.com/api/login/qrcode/client/login?key=" +
+                                    unikey + "&type=1", &hdrs);
+    const int code = json_int_field(js, "code");
+    static int poll_no = 0;
+    if (code != 800 && code != 801) {
+      flog("login: poll code=%d body=%.200s", code, js.c_str());
+      if (!hdrs.empty()) flog("login: headers=%.400s", hdrs.c_str());
+    }
+    // 响应头里出现 MUSIC_U 即视为登录成功
+    if (hdrs.find("MUSIC_U=") != std::string::npos) {
+      std::string cookie;
+      size_t pos = 0;
+      while (pos < hdrs.size()) {
+        size_t nl = hdrs.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? hdrs.substr(pos) : hdrs.substr(pos, nl - pos);
+        pos = (nl == std::string::npos) ? hdrs.size() : nl + 1;
+        size_t colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        std::string val = line.substr(colon + 1);
+        while (!val.empty() && (val[0] == ' ' || val[0] == '\t')) val.erase(0, 1);
+        size_t semi = val.find(';');
+        if (semi != std::string::npos) val = val.substr(0, semi);
+        if (val.find("MUSIC_U=") != std::string::npos) { cookie = val; break; }
+      }
+      if (!cookie.empty()) {
+        { std::lock_guard<std::mutex> lk(g_login_mu); g_cookie = cookie; }
+        save_cookie();
+        g_login_state.store(3);
+        flog("login: success from headers, cookie %zu bytes", cookie.size());
+        g_login_busy.store(false);
+        return;
+      }
+    }
+    if (code == 801) { g_login_state.store(1); flog("login: waiting scan"); continue; }
+    if (code == 802) { g_login_state.store(2); flog("login: scanned, waiting confirm"); continue; }
+    if (code == 800) { g_login_state.store(4); flog("login: qr invalid/expired (800)"); g_login_busy.store(false); return; }
+    if (code == 803) {
+      std::string cookie = json_str_field(js, "cookie");
+      if (!cookie.empty()) {
+        { std::lock_guard<std::mutex> lk(g_login_mu); g_cookie = cookie; }
+        save_cookie();
+        g_login_state.store(3);
+        flog("login: success, cookie %zu bytes", cookie.size());
+      } else {
+        flog("login: 803 without json cookie, waiting headers");
+        continue;
+      }
+      g_login_busy.store(false);
+      return;
+    }
+    if (code == 802) { g_login_state.store(4); flog("login: expired"); g_login_busy.store(false); return; }
+  }
+  g_login_busy.store(false);
+}
+
+void login_start() {
+  if (g_login_busy.exchange(true)) return;
+  g_login_state.store(1);
+  std::string hdr0;
+  std::string js = jni_http_get_h("https://music.163.com/api/login/qrcode/unikey?type=1", &hdr0);
+  if (!hdr0.empty()) {
+    std::string jar;
+    size_t pos = 0;
+    while (pos < hdr0.size()) {
+      size_t nl = hdr0.find('\n', pos);
+      std::string line = (nl == std::string::npos) ? hdr0.substr(pos) : hdr0.substr(pos, nl - pos);
+      pos = (nl == std::string::npos) ? hdr0.size() : nl + 1;
+      size_t c = line.find(':');
+      if (c == std::string::npos) continue;
+      std::string val = line.substr(c + 1);
+      while (!val.empty() && (val[0] == ' ' || val[0] == '\t')) val.erase(0, 1);
+      size_t semi = val.find(';');
+      if (semi != std::string::npos) val = val.substr(0, semi);
+      if (val.find('=') == std::string::npos) continue;
+      if (!jar.empty()) jar += "; ";
+      jar += val;
+    }
+    if (!jar.empty()) { g_jar = jar; flog("login: jar=%s", jar.c_str()); }
+  }
+  std::string unikey = json_str_field(js, "unikey");
+  if (unikey.empty()) {
+    g_login_state.store(4);
+    g_login_busy.store(false);
+    flog("login: unikey failed (%zu bytes)", js.size());
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_login_mu);
+    g_qr_payload = "https://music.163.com/login?codekey=" + unikey;
+  }
+  flog("login: unikey=%s", unikey.c_str());
+  build_qr();
+  std::thread(login_poll_thread, unikey).detach();
+}
+
+void login_load_cookie() {
+  FILE *f = fopen((g_data_dir + "/cookies.txt").c_str(), "rb");
+  if (!f) return;
+  std::string c;
+  char buf[4096];
+  size_t n;
+  while ((n = fread(buf, 1, sizeof(buf), f)) > 0) c.append(buf, n);
+  fclose(f);
+  if (!c.empty()) {
+    std::lock_guard<std::mutex> lk(g_login_mu);
+    g_cookie = c;
+    g_login_state.store(3);
+    flog("login: cookie loaded %zu bytes", c.size());
+  }
+}
+
+void parse_lrc_text(const std::string &all);
+void parse_trans_text(const std::string &all);
+
+void audio_thread_once();
+extern jobject g_mp_global;
+extern jobject g_eq_obj;
+extern int g_audio_session;
+extern std::atomic<int> g_stereo_fx;
+void apply_stereo(JNIEnv *env);
+extern std::atomic<int> g_eq_preset;
+void apply_eq(JNIEnv *env);
+std::atomic<bool> g_audio_thread_alive{false};
+jobject g_virt_obj = nullptr;
+void apply_stereo(JNIEnv *env) {
+  if (!env || g_audio_session <= 0) return;
+  if (!g_virt_obj) {
+    jclass vc = env->FindClass("android/media/audiofx/Virtualizer");
+    jmethodID ctor = vc ? env->GetMethodID(vc, "<init>", "(II)V") : nullptr;
+    jobject v = ctor ? env->NewObject(vc, ctor, (jint)g_audio_session, 0) : nullptr;
+    if (!v) { if (env->ExceptionCheck()) env->ExceptionClear(); flog("stereo: create failed"); return; }
+    g_virt_obj = env->NewGlobalRef(v);
+  }
+  jclass vc2 = env->FindClass("android/media/audiofx/Virtualizer");
+  jmethodID setEn = vc2 ? env->GetMethodID(vc2, "setEnabled", "(Z)I") : nullptr;
+  jmethodID setStr = vc2 ? env->GetMethodID(vc2, "setStrength", "(S)I") : nullptr;
+  if (!setEn) { env->ExceptionClear(); return; }
+  const bool on = g_stereo_fx.load() != 0;
+  env->CallIntMethod(g_virt_obj, setEn, on ? JNI_TRUE : JNI_FALSE);
+  if (on && setStr) env->CallIntMethod(g_virt_obj, setStr, (jshort)800);
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  flog("stereo: fx=%d", (int)on);
+}
+
+void apply_eq(JNIEnv *env) {
+  if (!env || g_audio_session <= 0) return;
+  const bool uw = g_underwater_fx.load();
+  const int preset = g_eq_preset.load();
+  if (!g_eq_obj) {
+    jclass eqCls = env->FindClass("android/media/audiofx/Equalizer");
+    jmethodID ctor = eqCls ? env->GetMethodID(eqCls, "<init>", "(II)V") : nullptr;
+    jobject eq = ctor ? env->NewObject(eqCls, ctor, (jint)g_audio_session, 0) : nullptr;
+    if (!eq) { if (env->ExceptionCheck()) env->ExceptionClear(); flog("eq: create failed"); return; }
+    g_eq_obj = env->NewGlobalRef(eq);
+  }
+  jclass eqCls = env->FindClass("android/media/audiofx/Equalizer");
+  jmethodID setEn = eqCls ? env->GetMethodID(eqCls, "setEnabled", "(Z)I") : nullptr;
+  jmethodID getBands = eqCls ? env->GetMethodID(eqCls, "getNumberOfBands", "()S") : nullptr;
+  jmethodID getBandFreq = eqCls ? env->GetMethodID(eqCls, "getCenterFreq", "(S)I") : nullptr;
+  jmethodID setLevel = eqCls ? env->GetMethodID(eqCls, "setBandLevel", "(SS)I") : nullptr;
+  if (!setEn || !getBands || !getBandFreq || !setLevel) { env->ExceptionClear(); return; }
+  env->CallIntMethod(g_eq_obj, setEn, (preset > 0 || uw) ? JNI_TRUE : JNI_FALSE);
+  if (preset <= 0 && !uw) { if (env->ExceptionCheck()) env->ExceptionClear(); return; }
+  const jshort nb = env->CallShortMethod(g_eq_obj, getBands);
+  for (jshort b = 0; b < nb; ++b) {
+    const jint freq = env->CallIntMethod(g_eq_obj, getBandFreq, b);
+    jshort level = 0;
+    if (uw) {
+      // 水下：高频大幅压低 + 低频略增，模拟闷声
+      if (freq >= 3000) level = -1500;
+      else if (freq >= 1000) level = -600;
+      else if (freq < 300) level = 300;
+    } else if (preset == 1) {           // 低音
+      if (freq < 300) level = 1000;
+      else if (freq < 1000) level = 400;
+    } else if (preset == 2) {    // 流行
+      if (freq < 300) level = 500;
+      else if (freq < 2000) level = 300;
+      else if (freq < 8000) level = 500;
+    } else if (preset == 3) {    // 人声
+      if (freq >= 300 && freq < 3400) level = 800;
+      else if (freq >= 3400 && freq < 8000) level = 300;
+    }
+    env->CallIntMethod(g_eq_obj, setLevel, b, level);
+  }
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  if (g_mp_global) {
+    jclass mpCls = env->FindClass("android/media/MediaPlayer");
+    jmethodID setVol = mpCls ? env->GetMethodID(mpCls, "setVolume", "(FF)V") : nullptr;
+    if (setVol) {
+      const float v = uw ? (float)g_volume.load() / 100.0f * 0.55f : (float)g_volume.load() / 100.0f;
+      env->CallVoidMethod(g_mp_global, setVol, v, v);
+      if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+  }
+  flog("eq: preset=%d uw=%d bands=%d", preset, (int)uw, (int)nb);
+}
+
+void audio_thread() {
+  g_audio_thread_alive.store(true);
+  struct Cleanup { ~Cleanup() { g_audio_thread_alive.store(false); } } cleanup;
+  while (g_running.load()) {
+    audio_thread_once();
+    if (g_running.load() && g_switch_req.load() < 0) break;
+    if (g_switch_req.load() >= 0) {
+      const int nx = g_switch_req.exchange(-1);
+      if (nx >= 0 && nx < kSongCount) {
+        g_song_idx.store(nx);
+        g_paused.store(false);
+        g_audio_started.store(false);
+        g_pos_ms.store(0);
+        g_audio_cmd.store(2);   // 切歌后自动开始播放（不需要再点播放）
+      }
+    }
+  }
+}
+
+void audio_thread_once() {
+  // 改为手动播放：等用户点菜单里的播放按钮（g_audio_cmd==2），最多等 600 秒
+  bool got_cmd = false;
+  for (int i = 0; i < 6000 && g_running.load(); ++i) {
+    if (g_audio_cmd.load() == 2) { got_cmd = true; break; }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  if (!g_running.load()) return;
+  if (!got_cmd) { flog("audio: idle timeout, thread exit"); return; }
+  g_audio_cmd.store(0);
+  g_switch_req.store(-1);   // 已在播放请求的歌，清掉残留切歌请求（避免刚播就重启一次）
+  JNIEnv *env = nullptr;
+  if (!g_vm || g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK) {
+    flog("audio: attach failed");
+    return;
+  }
+  jclass cls = env->FindClass("android/media/MediaPlayer");
+  if (!cls) { flog("audio: MediaPlayer class missing"); g_vm->DetachCurrentThread(); return; }
+  jmethodID ctor = env->GetMethodID(cls, "<init>", "()V");
+  jobject mp = env->NewObject(cls, ctor);
+  if (!mp) { flog("audio: NewObject failed"); env->ExceptionClear(); g_vm->DetachCurrentThread(); return; }
+  std::string path = g_data_dir + "/song.flac";
+  std::string src_url;
+  bool use_stream = g_stream_mode.load();
+  if (!use_stream && !g_local_audio_path.empty()) path = g_local_audio_path;
+  if (!use_stream && (path.empty() || access(path.c_str(), R_OK) != 0)) {
+    flog("audio: local file missing (%s) -> exit", path.c_str());
+    g_audio_started.store(false);
+    g_vm->DetachCurrentThread();
+    return;
+  }
+  if (g_song_idx.load() >= 0 && g_song_idx.load() < kSongCount) g_song_id.store(kSongs[g_song_idx.load()].id);
+  if (use_stream) {
+    g_lyric_reset.store(true);   // 仅在线播放时重置歌词（本地歌词已由 play_local_* 先清空）
+    if (g_song_idx.load() >= 0 && g_song_idx.load() < kSongCount) {
+      set_now_title(std::string(kSongs[g_song_idx.load()].name) + " - " + kSongs[g_song_idx.load()].artist);
+      sync_set_song("id:" + std::to_string(g_song_id.load()));
+    }
+    src_url = "https://music.163.com/song/media/outer/url?id=" + std::to_string(g_song_id.load()) + ".mp3";
+    std::string trans;
+    std::string lyr = fetch_netease_lyric(g_song_id.load(), &trans);
+    if (!lyr.empty()) parse_lrc_text(lyr);
+    if (!trans.empty()) parse_trans_text(trans);
+    path = src_url;
+  }
+  env->CallVoidMethod(mp, env->GetMethodID(cls, "setDataSource", "(Ljava/lang/String;)V"),
+                      env->NewStringUTF(path.c_str()));
+  bool ok = true;
+  if (env->ExceptionCheck()) { env->ExceptionClear(); flog("audio: setDataSource failed %s", path.c_str()); ok = false; }
+  if (ok) {
+    env->CallVoidMethod(mp, env->GetMethodID(cls, "prepare", "()V"));
+    if (env->ExceptionCheck()) { env->ExceptionClear(); flog("audio: prepare failed"); ok = false; }
+  }
+  if (ok) {
+    env->CallVoidMethod(mp, env->GetMethodID(cls, "setVolume", "(FF)V"),
+                        (float)(g_volume.load() / 100.0), (float)(g_volume.load() / 100.0));
+    env->CallVoidMethod(mp, env->GetMethodID(cls, "start", "()V"));
+    if (env->ExceptionCheck()) { env->ExceptionClear(); flog("audio: start failed"); ok = false; }
+    if (ok) {
+      jmethodID gas = env->GetMethodID(cls, "getAudioSessionId", "()I");
+      if (gas) {
+        g_audio_session = env->CallIntMethod(mp, gas);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        if (g_mp_global) env->DeleteGlobalRef(g_mp_global);
+        g_mp_global = env->NewGlobalRef(mp);
+        // 新的 MediaPlayer 有新的 audioSession：重建 Equalizer，否则 EQ 只在第一首生效
+        if (g_eq_obj) {
+          jclass eqOld = env->FindClass("android/media/audiofx/Equalizer");
+          jmethodID rel = eqOld ? env->GetMethodID(eqOld, "release", "()V") : nullptr;
+          if (rel) env->CallVoidMethod(g_eq_obj, rel);
+          if (env->ExceptionCheck()) env->ExceptionClear();
+          env->DeleteGlobalRef(g_eq_obj);
+          g_eq_obj = nullptr;
+        }
+        // 音频特效（EQ/Virtualizer）在本机被系统拒绝，跳过创建
+        if (false) apply_eq(env);
+        if (g_virt_obj) {
+          jclass vcls = env->FindClass("android/media/audiofx/Virtualizer");
+          jmethodID relv = vcls ? env->GetMethodID(vcls, "release", "()V") : nullptr;
+          if (relv) env->CallVoidMethod(g_virt_obj, relv);
+          if (env->ExceptionCheck()) env->ExceptionClear();
+          env->DeleteGlobalRef(g_virt_obj);
+          g_virt_obj = nullptr;
+        }
+        flog("audio: session=%d (effects unsupported by device)", g_audio_session);
+      }
+    }
+  }
+  if (!ok) {
+    env->CallVoidMethod(mp, env->GetMethodID(cls, "release", "()V"));
+    g_vm->DetachCurrentThread();
+    return;
+  }
+  jmethodID getPos = env->GetMethodID(cls, "getCurrentPosition", "()I");
+  jmethodID getDur = env->GetMethodID(cls, "getDuration", "()I");
+  jmethodID mPause = env->GetMethodID(cls, "pause", "()V");
+  jmethodID mStart = env->GetMethodID(cls, "start", "()V");
+  g_dur_ms.store(env->CallIntMethod(mp, getDur));
+  g_audio_started.store(true);
+  flog("audio: playing %s dur=%d ms", path.c_str(), g_dur_ms.load());
+  while (g_running.load(std::memory_order_relaxed)) {
+    const int cmd = g_audio_cmd.exchange(0);
+    if (cmd == 1) {
+      env->CallVoidMethod(mp, mPause);
+      g_paused.store(true);
+      flog("audio: paused");
+    } else if (cmd == 2) {
+      env->CallVoidMethod(mp, mStart);
+      g_paused.store(false);
+      flog("audio: resumed");
+    }
+    int sk = g_seek_req.exchange(-1);
+    if (sk >= 0) {
+      env->CallVoidMethod(mp, env->GetMethodID(cls, "seekTo", "(I)V"), sk);
+      if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+    int vol = g_volume.load();
+    static int last_vol = -1;
+    if (vol != last_vol) {
+      last_vol = vol;
+      env->CallVoidMethod(mp, env->GetMethodID(cls, "setVolume", "(FF)V"),
+                          (float)(vol / 100.0), (float)(vol / 100.0));
+    }
+    if (g_switch_req.load() >= 0) break;
+    const int p2 = env->CallIntMethod(mp, getPos);
+    g_pos_ms.store(p2);
+    const int dur2 = g_dur_ms.load();
+    if (dur2 > 0 && p2 >= dur2 - 250 && !g_paused.load()) {
+      flog("audio: finished (%d/%d)", p2, dur2);
+      g_audio_finished.store(true);
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+  }
+  env->CallVoidMethod(mp, env->GetMethodID(cls, "release", "()V"));
+  g_vm->DetachCurrentThread();
+  flog("audio: released");
+}
+
+// ---- LRC ------------------------------------------------------------------
+struct LrcLine { int ms; std::string text; };
+std::vector<LrcLine> g_lrc;
+std::mutex g_lrc_mu;
+
+void parse_lrc_text(const std::string &all) {
+  // 第一遍：统计“同时间戳出现两次”的行数，判断是否双语歌词
+  int dupPairs = 0, totalLines = 0, lastMs = -1;
+  {
+    size_t p0 = 0;
+    while (p0 < all.size()) {
+      size_t nl0 = all.find('\n', p0);
+      std::string s0 = (nl0 == std::string::npos) ? all.substr(p0) : all.substr(p0, nl0 - p0);
+      p0 = (nl0 == std::string::npos) ? all.size() : nl0 + 1;
+      while (!s0.empty() && s0.back() == '\r') s0.pop_back();
+      if (s0.size() < 10 || s0[0] != '[') continue;
+      auto cl0 = s0.find(']');
+      if (cl0 == std::string::npos) continue;
+      int m0 = 0, sec0 = 0, ms0 = 0;
+      if (sscanf(s0.substr(1, cl0 - 1).c_str(), "%d:%d.%d", &m0, &sec0, &ms0) != 3) continue;
+      std::string t0 = s0.substr(cl0 + 1);
+      if (!t0.empty() && t0[0] == ' ') t0.erase(0, 1);
+      if (t0.empty()) continue;
+      const int abs0 = m0 * 60000 + sec0 * 1000 + ms0;
+      if (abs0 == lastMs) ++dupPairs;
+      else ++totalLines;
+      lastMs = abs0;
+    }
+  }
+  // 只有同时间戳比例够高(>=25%)才认定为“原文+翻译”双语格式
+  const bool bilingual = (totalLines > 0 && dupPairs * 4 >= totalLines);
+
+  std::vector<LrcLine> outLrc;
+  g_lrc.clear();
+  std::vector<std::pair<int, std::string>> fileTrans;
+  size_t pos = 0;
+  while (pos < all.size()) {
+    size_t nl = all.find('\n', pos);
+    std::string s = (nl == std::string::npos) ? all.substr(pos) : all.substr(pos, nl - pos);
+    pos = (nl == std::string::npos) ? all.size() : nl + 1;
+    while (!s.empty() && (s.back() == '\r')) s.pop_back();
+    if (s.size() < 10 || s[0] != '[') continue;
+    auto close = s.find(']');
+    if (close == std::string::npos) continue;
+    std::string ts = s.substr(1, close - 1);
+    int mm = 0, ss = 0, ms = 0;
+    if (sscanf(ts.c_str(), "%d:%d.%d", &mm, &ss, &ms) != 3) continue;
+    std::string text = s.substr(close + 1);
+    if (!text.empty() && text[0] == ' ') text.erase(0, 1);
+    const int msAbs = mm * 60000 + ss * 1000 + ms;
+    if (text.empty()) {
+      // 空时间戳行 = 间奏/空白标记，保留下来用于清空歌词
+      outLrc.push_back({msAbs, ""});
+      continue;
+    }
+    // 双语 LRC：同一时间戳的第二行当作翻译
+    if (bilingual && !outLrc.empty() && outLrc.back().ms == msAbs && outLrc.back().text != text) {
+      fileTrans.push_back({msAbs, text});
+      continue;
+    }
+    outLrc.push_back({msAbs, text});
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_lrc_mu);
+    g_lrc.swap(outLrc);
+  }
+  // 按这首歌自身的行间隔估算“每字演唱时长”（自适应，比固定值准）
+  {
+    std::vector<float> samples;
+    std::lock_guard<std::mutex> lk(g_lrc_mu);
+    for (size_t i = 0; i + 1 < g_lrc.size(); ++i) {
+      const int gap = g_lrc[i + 1].ms - g_lrc[i].ms;
+      size_t chars_n = 0;
+      for (unsigned char ch : g_lrc[i].text) if ((ch & 0xC0) != 0x80) ++chars_n;
+      if (gap < 800 || gap > 8000 || chars_n < 3 || chars_n > 24) continue;
+      samples.push_back((float)gap / (float)chars_n);
+    }
+    if (samples.size() >= 6) {
+      std::sort(samples.begin(), samples.end());
+      float med = samples[samples.size() / 2];
+      if (med < 180.0f) med = 180.0f;
+      if (med > 750.0f) med = 750.0f;
+      g_pace_ms.store((int)med);
+      flog("lrc: pace=%d ms/char (samples=%zu)", (int)med, samples.size());
+    }
+  }
+  g_lyric_blank.store(g_lrc.empty());
+  if (!fileTrans.empty()) {
+    std::lock_guard<std::mutex> lk(g_trans_mu);
+    g_trans_lines = std::move(fileTrans);
+    flog("lrc: %zu bilingual translation lines", g_trans_lines.size());
+  }
+  flog("lrc: parsed %zu lines (bilingual=%d dup=%d)", g_lrc.size(), (int)bilingual, dupPairs);
+}
+
+void parse_trans_text(const std::string &all) {
+  std::vector<std::pair<int, std::string>> out;
+  size_t pos = 0;
+  while (pos < all.size()) {
+    size_t nl = all.find('\n', pos);
+    std::string s = (nl == std::string::npos) ? all.substr(pos) : all.substr(pos, nl - pos);
+    pos = (nl == std::string::npos) ? all.size() : nl + 1;
+    while (!s.empty() && s.back() == '\r') s.pop_back();
+    if (s.size() < 10 || s[0] != '[') continue;
+    auto close = s.find(']');
+    if (close == std::string::npos) continue;
+    std::string ts = s.substr(1, close - 1);
+    int mm = 0, ss = 0, ms = 0;
+    if (sscanf(ts.c_str(), "%d:%d.%d", &mm, &ss, &ms) != 3) continue;
+    std::string text = s.substr(close + 1);
+    if (!text.empty() && text[0] == ' ') text.erase(0, 1);
+    if (text.empty()) continue;
+    out.push_back({mm * 60000 + ss * 1000 + ms, text});
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_trans_mu);
+    g_trans_lines.swap(out);
+  }
+  flog("trans: parsed %zu lines", g_trans_lines.size());
+}
+
+void load_lrc() {
+  std::string p = g_data_dir + "/lyrics.lrc";
+  FILE *f = fopen(p.c_str(), "rb");
+  if (!f) { flog("lrc: not found %s", p.c_str()); return; }
+  std::string all;
+  char buf[2048];
+  while (fgets(buf, sizeof(buf), f)) all += buf;
+  fclose(f);
+  parse_lrc_text(all);
+}
+
+size_t lrc_index_nolock(int pos_ms) {
+  if (g_lrc.empty()) return (size_t)-1;
+  if (pos_ms < g_lrc[0].ms) return (size_t)-1;   // 前奏阶段不提前显示第一句
+  size_t lo = 0, hi = g_lrc.size();
+  while (lo < hi) {
+    size_t mid = (lo + hi) / 2;
+    if (g_lrc[mid].ms <= pos_ms) lo = mid + 1; else hi = mid;
+  }
+  return lo == 0 ? 0 : lo - 1;
+}
+
+size_t lrc_index(int pos_ms) {
+  std::lock_guard<std::mutex> lk(g_lrc_mu);
+  return lrc_index_nolock(pos_ms);
+}
+
+// ---- HUD ------------------------------------------------------------------
+pl::modmenu::DrawCommand rect(float x, float y, float w, float h, uint32_t c) {
+  pl::modmenu::DrawCommand d{}; d.type = 3; d.x = x; d.y = y; d.w = w; d.h = h; d.color = c; return d;
+}
+pl::modmenu::DrawCommand text(std::string_view s, float x, float y, float sz, uint32_t c) {
+  pl::modmenu::DrawCommand d{}; d.type = 0; d.x = x; d.y = y; d.size = sz; d.color = c;
+  putString(d.text, s); putString(d.fontId, g_font_id); putString(d.imageId, ""); return d;
+}
+
+// 前向声明（定义在本文件更后面）
+struct MapRange;
+MapRange find_range_raw(uintptr_t);
+extern "C" void probe_stub_0();
+extern "C" void probe_stub_1();
+extern "C" void probe_stub_2();
+extern "C" void probe_stub_3();
+extern "C" void probe_stub_4();
+extern "C" void probe_stub_5();
+extern "C" void probe_stub_6();
+extern "C" void probe_stub_7();
+MapRange find_range(uintptr_t);
+
+std::atomic<uintptr_t> g_router{0};
+std::atomic<bool> g_matcher_hooked{false};
+
+// 路由安装函数（66.1 @ 0x9f93140）：捕获 Router*
+using InstallRoutesFn = long (*)(void *, void *, void *, void *, void *, void *, void *, void *);
+extern "C" void *g_install_orig;
+long on_install_routes(void *a0, void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7) {
+  auto orig = (InstallRoutesFn)g_install_orig;
+  if (!orig) { flog("installRoutes: no orig"); return 0; }
+  long ret = orig(a0, a1, a2, a3, a4, a5, a6, a7);
+  if (a1 && !g_router.load()) {
+    const uintptr_t r = (uintptr_t)a1 & 0x00FFFFFFFFFFFFFFULL;
+    g_router.store(r);
+    flog("router captured @0x%llx", (unsigned long long)r);
+  }
+  (void)a0; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7;
+  return ret;
+}
+void *g_install_orig = nullptr;
+
+// RouteMatcher vtable 函数（离线 vtable.py 解出，file vaddr）
+static const uintptr_t kRouteMatcherFns[10] = {
+    0x9f9602c, 0x9f961a8, 0x9f8e1e4, 0x9f8e528, 0x9f8e878,
+    0x9f8e964, 0x9f8ebf4, 0x9f8ed18, 0x9f8eedc, 0x9f8eff4,
+};
+
+bool install_route_matcher_hooks() {
+  const uintptr_t lb = g_lib_base.load();
+  if (!lb) return false;
+  int ok = 0;
+  for (int i = 0; i < 10; ++i) {
+    void *stub = nullptr;
+    switch (i) {
+      case 0: stub = (void *)&probe_stub_0; break;
+      case 1: stub = (void *)&probe_stub_1; break;
+      case 2: stub = (void *)&probe_stub_2; break;
+      case 3: stub = (void *)&probe_stub_3; break;
+      case 4: stub = (void *)&probe_stub_4; break;
+      case 5: stub = (void *)&probe_stub_5; break;
+      case 6: stub = (void *)&probe_stub_6; break;
+      case 7: stub = (void *)&probe_stub_7; break;
+      case 8: stub = (void *)&probe_stub_8; break;
+      case 9: stub = (void *)&probe_stub_9; break;
+      default: continue;
+    }
+    const uintptr_t target = lb + kRouteMatcherFns[i];
+    const int rc = pl::memory::hook((void *)target, stub, (void **)&g_hook_orig[i],
+                                    pl::memory::Normal);
+    flog("RM hook slot%d target=0x%llx rc=%d", i, (unsigned long long)target, rc);
+    if (rc == 0) ++ok;
+  }
+  flog("RM hooks installed=%d", ok);
+  return ok > 0;
+}
+
+void setup_matcher_hooks() {
+  if (!g_running.load()) return;
+  const uintptr_t router = g_router.load();
+  if (!router) return;
+  const uintptr_t lb = g_lib_base.load();
+  auto mapped = [&](uintptr_t p) {
+    p &= 0x00FFFFFFFFFFFFFFULL;
+    if (!p) return false;
+    MapRange r = find_range(p);
+    return r.start != 0;
+  };
+  auto in_lib = [&](uintptr_t p) { return p >= lb && p < lb + 0x15000000ULL; };
+  // [router+0x70] = RouteMatcher*
+  uintptr_t matcher_ptr_addr = router + 0x70;
+  if (!mapped(matcher_ptr_addr)) { flog("matcher: router+0x70 unmapped"); return; }
+  uintptr_t matcher = *(uintptr_t *)matcher_ptr_addr & 0x00FFFFFFFFFFFFFFULL;
+  if (!mapped(matcher)) { flog("matcher: null matcher"); return; }
+  uintptr_t vtbl = *(uintptr_t *)matcher;
+  if (!in_lib(vtbl)) { flog("matcher: vtable not in lib 0x%llx", (unsigned long long)vtbl); return; }
+  flog("matcher=0x%llx vtbl=0x%llx", (unsigned long long)matcher, (unsigned long long)vtbl);
+  int hooked = 0;
+  for (int i = 0; i < 8; ++i) {
+    uintptr_t fn = *(uintptr_t *)(vtbl + 8 * i);
+    if (!in_lib(fn)) continue;
+    void *stub = nullptr;
+    switch (i) {
+      case 0: stub = (void *)&probe_stub_0; break;
+      case 1: stub = (void *)&probe_stub_1; break;
+      case 2: stub = (void *)&probe_stub_2; break;
+      case 3: stub = (void *)&probe_stub_3; break;
+      case 4: stub = (void *)&probe_stub_4; break;
+      case 5: stub = (void *)&probe_stub_5; break;
+      case 6: stub = (void *)&probe_stub_6; break;
+      case 7: stub = (void *)&probe_stub_7; break;
+    }
+    if (!stub) continue;
+    const int rc = pl::memory::hook((void *)fn, stub, (void **)&g_hook_orig[200 + i], pl::memory::Normal);
+    flog("matcher hook slot%d @0x%llx rc=%d", i, (unsigned long long)fn, rc);
+    if (rc == 0) ++hooked;
+  }
+  g_matcher_hooked.store(hooked > 0);
+  flog("matcher hooks installed=%d", hooked);
+}
+
+// ===== Dango TextFlash：闪词（新句出现时词从四周砸到位） =====
+std::atomic<bool> g_show_flash{false};
+std::atomic<int> g_preview_until{0};   // ms 时间戳：样式预览
+struct FlashTok { std::string s; float tx = 0, ty = 0, ox = 0, oy = 0, delay = 0, size = 40; };
+static std::vector<FlashTok> g_flash_toks;
+static std::atomic<int> g_flash_start_ms{0};
+static std::atomic<bool> g_flash_on{false};
+
+static void build_flash(const std::string &text, int start_ms, float sw, float sh) {
+  g_flash_toks.clear();
+  if (text.empty() || sw <= 0 || sh <= 0) { g_flash_on.store(false); return; }
+  const float fs = sh * 0.055f;
+  // 分词：CJK 单字、拉丁按词
+  struct Tok { std::string s; float w; };
+  std::vector<Tok> toks;
+  std::string word;
+  auto flush = [&]() { if (!word.empty()) { toks.push_back({word, fs * 0.55f * (float)word.size()}); word.clear(); } };
+  for (size_t i = 0; i < text.size();) {
+    unsigned char c = (unsigned char)text[i];
+    if (c < 0x80) {
+      if (isalnum(c) || c == '\'') { word += (char)c; ++i; }
+      else { flush(); ++i; }
+    } else {
+      flush();
+      int len = (c >= 0xF0) ? 4 : (c >= 0xE0) ? 3 : 2;
+      toks.push_back({text.substr(i, (size_t)len), fs});
+      i += (size_t)len;
+    }
+  }
+  flush();
+  if (toks.empty()) { g_flash_on.store(false); return; }
+  // 排版：居中，超过 66% 宽换行
+  const float maxW = sw * 0.66f;
+  std::vector<float> xs(toks.size()), ys(toks.size());
+  float cursor = 0, rowY = 0;
+  size_t rowStart = 0;
+  auto flushRow = [&](size_t rs, size_t re) {
+    float rw = 0;
+    for (size_t k = rs; k < re; ++k) rw += toks[k].w;
+    float x = (sw - rw) * 0.5f;
+    for (size_t k = rs; k < re; ++k) { xs[k] = x; x += toks[k].w; ys[k] = sh * 0.26f + rowY; }
+  };
+  for (size_t k = 0; k < toks.size(); ++k) {
+    if (cursor + toks[k].w > maxW && k > rowStart) {
+      flushRow(rowStart, k);
+      rowStart = k; cursor = 0; rowY += fs * 1.22f;
+    }
+    cursor += toks[k].w;
+  }
+  flushRow(rowStart, toks.size());
+
+  g_flash_toks.reserve(toks.size());
+  for (size_t k = 0; k < toks.size(); ++k) {
+    FlashTok t;
+    t.s = toks[k].s;
+    t.tx = xs[k];
+    t.ty = ys[k];
+    t.size = fs;
+    const int seed = start_ms * 31 + (int)k * 977;
+    const float ang = (float)((seed * 2654435761u >> 9) & 0xFF) / 255.0f * 6.28318f;
+    const float dist = sw * (0.10f + 0.14f * (float)((seed >> 4) & 0x3F) / 63.0f);
+    t.ox = std::cos(ang) * dist;
+    t.oy = std::sin(ang) * dist;
+    t.delay = (float)(40 + (int)k * 38);
+    g_flash_toks.push_back(t);
+  }
+  g_flash_start_ms.store(start_ms);
+  g_flash_on.store(true);
+}
+
+static void draw_flash(std::vector<pl::modmenu::DrawCommand> &cmds, int now_ms, float sw, float sh,
+                       bool in_world, uint32_t rgb_sung, uint32_t rgb_glow) {
+  if (!g_show_flash.load() || !g_flash_on.load() || !in_world) return;
+  const int el = now_ms - g_flash_start_ms.load();
+  if (el < 0) return;
+  const float life = 1100.0f;
+  if ((float)el > life) { g_flash_on.store(false); return; }
+  const float fade = (float)el > life - 300.0f ? std::fmax(0.0f, (life - (float)el) / 500.0f) : 1.0f;
+  for (auto &t : g_flash_toks) {
+    const float tt = ((float)el - t.delay) / 380.0f;
+    if (tt <= 0.0f) continue;
+    const float x = std::fmin(1.0f, tt);
+    const float e = 1.0f - (1.0f - x) * (1.0f - x) * (1.0f - x);
+    const float px = t.tx + t.ox * (1.0f - e);
+    const float py = t.ty + t.oy * (1.0f - e);
+    const float scl = t.size * (1.0f + 0.55f * (1.0f - e));
+    const float al = std::fmin(1.0f, tt * 1.8f) * fade;
+    const uint32_t a8 = (uint32_t)(al * 255.0f + 0.5f);
+    auto mk = [&](float ox2, float oy2, float sz2, uint32_t color) {
+      cmds.push_back(text(t.s, px + ox2, py + oy2, sz2, color));
+    };
+    mk(-scl * 0.05f, -scl * 0.05f, scl * 1.16f, ((a8 / 4) << 24) | (rgb_glow & 0xFFFFFFu));
+    mk(0, 0, scl, (a8 << 24) | (rgb_sung & 0xFFFFFFu));
+  }
+}
+
+// ===== 本地音乐（mp3/flac + 同名 lrc） =====
+std::vector<std::pair<std::string, std::string>> g_local_tracks;
+
+// 公共目录读取被系统媒体权限挡住，改为只扫描模组自己的 music 目录
+static void auto_import_music() {
+  if (g_data_dir.empty()) return;
+  const char *srcDirs[] = { g_data_dir.c_str() };   // 模组自己的目录（游戏可读写）
+  const std::string dst = g_data_dir + "/music";
+  const char *dstHint = dst.c_str();
+  (void)dstHint;
+  mkdir(dst.c_str(), 0775);
+  int copied = 0;
+  for (const char *sd : srcDirs) {
+    DIR *d = opendir(sd);
+    if (!d) { flog("auto-import: opendir FAIL %s (errno=%d)", sd, errno); continue; }
+    int entCount = 0, audioCount = 0;
+    flog("auto-import: scanning %s", sd);
+    while (struct dirent *ent = readdir(d)) {
+      const std::string name = ent->d_name;
+      if (name == "." || name == ".." || name[0] == '.') continue;
+      ++entCount;
+      std::string low = name;
+      for (auto &c : low) c = (char)tolower((unsigned char)c);
+      auto ends = [&](const char *suf) { return low.size() > strlen(suf) && low.compare(low.size() - strlen(suf), strlen(suf), suf) == 0; };
+      if (!(ends(".mp3") || ends(".flac") || ends(".m4a") || ends(".ogg") || ends(".wav") || ends(".aac") || ends(".ncm") || ends(".lrc"))) continue;
+      ++audioCount;
+      const std::string from = std::string(sd) + "/" + name;
+      const std::string to = dst + "/" + name;
+      struct stat stFrom {}, stTo {};
+      if (stat(from.c_str(), &stFrom) != 0) continue;
+      if (stat(to.c_str(), &stTo) == 0 && stTo.st_size == stFrom.st_size) continue;   // 已存在
+      FILE *fi = fopen(from.c_str(), "rb");
+      if (!fi) continue;
+      FILE *fo = fopen(to.c_str(), "wb");
+      if (!fo) { fclose(fi); continue; }
+      char buf2[1 << 16];
+      size_t n = 0;
+      while ((n = fread(buf2, 1, sizeof(buf2), fi)) > 0) fwrite(buf2, 1, n, fo);
+      fclose(fi); fclose(fo);
+      ++copied;
+    }
+    closedir(d);
+    flog("auto-import: %s entries=%d audio=%d", sd, entCount, audioCount);
+  }
+  flog("auto-import: done copied=%d", copied);
+}
+
+// 把 music 目录里的 zip 压缩包自动解压（里面的音频/歌词导入后删除 zip）
+static void extract_zips_in_music_dir() {
+  if (g_data_dir.empty()) return;
+  const std::string dir = g_data_dir + "/music";
+  DIR *d = opendir(dir.c_str());
+  if (!d) return;
+  std::vector<std::string> zips;
+  while (struct dirent *ent = readdir(d)) {
+    std::string name = ent->d_name;
+    if (name.size() > 4) {
+      std::string low = name;
+      for (auto &c : low) c = (char)tolower((unsigned char)c);
+      if (low.compare(low.size() - 4, 4, ".zip") == 0) zips.push_back(dir + "/" + name);
+    }
+  }
+  closedir(d);
+  if (zips.empty()) return;
+  JNIEnv *env = nullptr;
+  if (g_vm) g_vm->GetEnv((void **)&env, JNI_VERSION_1_6);
+  if (!env) return;
+  for (auto &zp : zips) {
+    jclass fisCls = env->FindClass("java/io/FileInputStream");
+    jmethodID fisCtor = fisCls ? env->GetMethodID(fisCls, "<init>", "(Ljava/lang/String;)V") : nullptr;
+    jstring js = env->NewStringUTF(zp.c_str());
+    jobject fis = (fisCtor && js) ? env->NewObject(fisCls, fisCtor, js) : nullptr;
+    if (!fis) { env->ExceptionClear(); continue; }
+    const int got = import_zip_stream(env, fis);
+    jmethodID closeM = fisCls ? env->GetMethodID(fisCls, "close", "()V") : nullptr;
+    if (closeM) env->CallVoidMethod(fis, closeM);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    std::remove(zp.c_str());
+    flog("unzip: %s -> %d files", zp.c_str(), got);
+  }
+}
+
+static void scan_local_music() {
+  g_local_tracks.clear();
+  char ownDir[512];
+  snprintf(ownDir, sizeof(ownDir), "%s/music", g_data_dir.c_str());
+  // 只扫描本实例自己的音乐目录（避免混入其他实例/下载目录的歌）
+  const char *dirs[1] = {ownDir};
+  for (const char *d : dirs) {
+    { if (g_local_tracks.size() >= 40) break; }
+    DIR *dp = opendir(d);
+    if (!dp) { flog("local: opendir fail %s", d); continue; }
+    struct dirent *de;
+    int found = 0;
+    while ((de = readdir(dp)) != nullptr) {
+      if (de->d_name[0] == '.') continue;
+      std::string fn = de->d_name;
+      if (fn.size() < 5) continue;
+      std::string low = fn;
+      for (auto &c : low) c = (char)tolower((unsigned char)c);
+      const bool okExt = (low.size() > 4 && (low.compare(low.size()-4,4,".mp3")==0 ||
+                          low.compare(low.size()-4,4,".m4a")==0 ||
+                          low.compare(low.size()-4,4,".ogg")==0)) ||
+                         (low.size() > 5 && low.compare(low.size()-5,5,".flac")==0) ||
+                         (low.size() > 4 && low.compare(low.size()-4,4,".ncm")==0);
+      if (!okExt) continue;
+      {
+        bool dup = false;
+        for (auto &t : g_local_tracks) if (t.first == fn) { dup = true; break; }
+        if (dup) continue;
+        g_local_tracks.push_back({fn, std::string(d) + "/" + fn});
+      }
+      ++found;
+      if (g_local_tracks.size() >= 40) break;
+    }
+    closedir(dp);
+    flog("local: %s -> %d files", d, found);
+    if (g_local_tracks.size() >= 40) break;
+  }
+  flog("local: scanned %zu tracks", g_local_tracks.size());
+}
+
+static void play_local_track(int i) {
+  if (i < 0 || i >= (int)g_local_tracks.size()) return;
+  g_local_cur.store(i);
+  g_lyric_reset.store(true);
+  g_song_serial.fetch_add(1);
+  g_audio_finished.store(false);
+  {
+    std::string k = g_local_tracks[(size_t)i].first;   // 文件名作为 key
+    sync_set_song(k);
+  }
+  const std::string &path = g_local_tracks[(size_t)i].second;
+  std::string low = path;
+  for (auto &c : low) c = (char)tolower((unsigned char)c);
+  if (low.size() >= 4 && low.compare(low.size() - 4, 4, ".ncm") == 0) {
+    g_stream_mode.store(false);
+    play_local_ncm(path);
+    return;
+  }
+  g_local_audio_path = path;
+  g_stream_mode.store(false);
+  // 同名 lrc
+  std::string lrcPath = path;
+  size_t dot = lrcPath.rfind('.');
+  if (dot != std::string::npos) lrcPath = lrcPath.substr(0, dot) + ".lrc";
+  std::FILE *f = fopen(lrcPath.c_str(), "rb");
+  if (f) {
+    std::string all;
+    char buf[8192]; size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) all.append(buf, n);
+    fclose(f);
+    std::string text = all;
+    // 去 BOM
+    if (text.size() > 3 && (unsigned char)text[0] == 0xEF) text = text.substr(3);
+    parse_lrc_text(text);
+    flog("local: lrc loaded %s (%zu bytes)", lrcPath.c_str(), all.size());
+  } else {
+    flog("local: no lrc for %s, try netease auto-match", path.c_str());
+    std::string fname = path;
+    size_t slash = fname.rfind('/');
+    if (slash != std::string::npos) fname = fname.substr(slash + 1);
+    size_t dot2 = fname.rfind('.');
+    if (dot2 != std::string::npos) fname = fname.substr(0, dot2);
+    for (auto &c : fname) if (c == '_') c = ' ';
+    std::thread([fname] {
+      // 解析「歌手 - 歌名」，并做结果校验以降低错配
+      std::string artist, title;
+      size_t sep = fname.find(" - ");
+      if (sep == std::string::npos) sep = fname.find(" – ");
+      if (sep == std::string::npos) sep = fname.find(" — ");
+      if (sep != std::string::npos) {
+        artist = fname.substr(0, sep);
+        title = fname.substr(sep + 3);
+      } else {
+        std::string low = fname;
+        for (auto &c : low) c = (char)tolower((unsigned char)c);
+        size_t sp = low.rfind(' ');
+        if (sp != std::string::npos) { artist = fname.substr(0, sp); title = fname.substr(sp + 1); }
+        else title = fname;
+      }
+      auto norm = [](std::string s) {
+        std::string o;
+        for (unsigned char c : s) {
+          // 只过滤 ASCII 空白/标点，中文按字节原样保留
+          if (c < 0x80 && (c == ' ' || c == '(' || c == ')' || c == '-' || c == '.' || c == ',' ||
+                           c == '\'' || c == '"' || c == '!' || c == '?' || c == '&' || c == '/')) continue;
+          o.push_back((char)c);
+        }
+        return o;
+      };
+      auto tryQuery = [&](const std::string &raw) -> long long {
+        std::string js = jni_http_get("https://music.163.com/api/search/get/web?s=" + url_encode(raw) +
+                                      "&type=1&offset=0&limit=1");
+        const long long id = json_ll_field(js, "id");
+        const std::string nres = json_str_field(js, "name");
+        flog("local: search '%s' -> id=%lld name='%s'", raw.c_str(), id, nres.c_str());
+        if (id <= 0) return 0;
+        const std::string nt = norm(title), nr = norm(nres);
+        flog("local: norm title='%s' name='%s'", nt.c_str(), nr.c_str());
+        if (!nt.empty() && !nr.empty()) {
+          if (nr.find(nt) != std::string::npos || nt.find(nr) != std::string::npos) return id;
+          // 宽松：前 4 个字符（UTF-8 字节）相同也算匹配（含全角/半角差异、标题截断）
+          const size_t cmp = std::fmin<size_t>(4, std::fmin(nt.size(), nr.size()));
+          if (cmp > 0 && nt.compare(0, cmp, nr, 0, cmp) == 0) return id;
+        }
+        return -id;   // 找到但名字对不上
+      };
+      long long id = 0;
+      long long lastHit = 0;
+      auto tryQ = [&](const std::string &raw) -> long long { long long r = tryQuery(raw); if (r > 0) return r; if (r < 0 && lastHit == 0) lastHit = -r; return 0; };
+      id = tryQ(title + " " + artist);
+      if (id <= 0) id = tryQ(title);
+      if (id <= 0) id = tryQ(fname);
+      if (id <= 0 && lastHit > 0) { id = lastHit; flog("local: fuzzy accept id=%lld", id); }
+      if (id <= 0) { flog("local: no confident netease match"); return; }
+      std::string trans;
+      std::string lyr = fetch_netease_lyric(id, &trans);
+      request_cover(id);
+      if (g_yrc_ready.load() == 0) kugou_try_krc(title, artist);
+      if (!lyr.empty()) { parse_lrc_text(lyr); flog("local: netease lyric loaded id=%lld", id); }
+      if (!trans.empty()) parse_trans_text(trans);
+    }).detach();
+  }
+  g_audio_started.store(false);
+  g_paused.store(false);
+  g_pos_ms.store(0);
+  g_switch_req.store(g_song_idx.load() >= 0 ? g_song_idx.load() : 0);
+  g_audio_cmd.store(2);
+  {
+    extern std::atomic<bool> g_audio_thread_alive;
+    extern void audio_thread();
+    if (!g_audio_thread_alive.load()) std::thread(audio_thread).detach();
+  }
+  {
+    std::string t = path;
+    size_t sl = t.rfind('/'); if (sl != std::string::npos) t = t.substr(sl + 1);
+    size_t dt2 = t.rfind('.'); if (dt2 != std::string::npos) t = t.substr(0, dt2);
+    set_now_title(t);
+  }
+  flog("local: play %s", path.c_str());
+}
+
+
+// ===================== NCM（网易云加密音乐）解密 =====================
+static std::string jbytes_to_string(JNIEnv *env, jbyteArray arr) {
+  if (!arr) return {};
+  jsize n = env->GetArrayLength(arr);
+  std::string out((size_t)n, '\0');
+  env->GetByteArrayRegion(arr, 0, n, (jbyte *)&out[0]);
+  return out;
+}
+
+static std::string aes_ecb_decrypt_str(const std::string &data, const unsigned char *key16) {
+  std::string out;
+  if (!g_vm) return out;
+  JNIEnv *env = nullptr;
+  bool attached = false;
+  if (g_vm->GetEnv((void **)&env, JNI_VERSION_1_6) == JNI_EDETACHED) {
+    if (g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return out;
+    attached = true;
+  }
+  auto done = [&]() { if (attached) g_vm->DetachCurrentThread(); };
+  jclass cipherCls = env->FindClass("javax/crypto/Cipher");
+  jmethodID getInst = cipherCls ? env->GetStaticMethodID(cipherCls, "getInstance", "(Ljava/lang/String;)Ljavax/crypto/Cipher;") : nullptr;
+  jobject cipher = getInst ? env->CallStaticObjectMethod(cipherCls, getInst, env->NewStringUTF("AES/ECB/PKCS5Padding")) : nullptr;
+  if (!cipher) { jni_log_exception(env, "Cipher.getInstance"); done(); return out; }
+  jclass sksCls = env->FindClass("javax/crypto/spec/SecretKeySpec");
+  jmethodID sksCtor = sksCls ? env->GetMethodID(sksCls, "<init>", "([BLjava/lang/String;)V") : nullptr;
+  jbyteArray keyArr = env->NewByteArray(16);
+  env->SetByteArrayRegion(keyArr, 0, 16, (const jbyte *)key16);
+  jobject sks = sksCtor ? env->NewObject(sksCls, sksCtor, keyArr, env->NewStringUTF("AES")) : nullptr;
+  jmethodID initM = env->GetMethodID(cipherCls, "init", "(ILjava/security/Key;)V");
+  // DECRYPT_MODE = 2
+  if (sks) env->CallVoidMethod(cipher, initM, 2, sks);
+  jbyteArray dataArr = env->NewByteArray((jsize)data.size());
+  env->SetByteArrayRegion(dataArr, 0, (jsize)data.size(), (const jbyte *)data.data());
+  jmethodID doFinal = env->GetMethodID(cipherCls, "doFinal", "([B)[B");
+  jbyteArray res = doFinal ? (jbyteArray)env->CallObjectMethod(cipher, doFinal, dataArr) : nullptr;
+  if (env->ExceptionCheck()) jni_log_exception(env, "aes decrypt");
+  if (res) out = jbytes_to_string(env, res);
+  done();
+  return out;
+}
+
+// ===== 酷狗 KRC 逐字歌词（免登录兜底）=====
+static int krc_parse_to(const std::string &text, std::vector<int32_t> &cs,
+                        std::vector<int32_t> &cd, std::vector<YrcLineInfo> &li,
+                        std::vector<std::pair<int, std::string>> *lines_out = nullptr) {
+  cs.clear(); cd.clear(); li.clear();
+  if (lines_out) lines_out->clear();
+  std::string lineText;
+  size_t pos = 0;
+  while (pos < text.size() && (int)li.size() < kMaxYrcLines) {
+    size_t nl = text.find('\n', pos);
+    std::string s = (nl == std::string::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
+    pos = (nl == std::string::npos) ? text.size() : nl + 1;
+    while (!s.empty() && (s.back() == '\r' || s.back() == ' ')) s.pop_back();
+    if (s.size() < 8 || s[0] != '[') continue;
+    const size_t rb = s.find(']');
+    if (rb == std::string::npos) continue;
+    int lstart = 0, ldur = 0;
+    if (sscanf(s.c_str() + 1, "%d,%d", &lstart, &ldur) != 2) continue;
+    const int off = (int)cs.size();
+    lineText.clear();
+    size_t i = rb + 1;
+    while (i < s.size() && (int)cs.size() < kMaxYrcChars) {
+      if (s[i] != '<') { ++i; continue; }
+      const size_t re = s.find('>', i);
+      if (re == std::string::npos) break;
+      int wo = 0, wd = 0;
+      if (sscanf(s.c_str() + i + 1, "%d,%d", &wo, &wd) >= 2) {
+        size_t j = re + 1;
+        int nch = 0;
+        for (; j < s.size() && s[j] != '<'; ++j) {
+          if (((unsigned char)s[j] & 0xC0) != 0x80) ++nch;
+          lineText.push_back(s[j]);
+        }
+        if (nch > 0) {
+          const float per = std::fmax(1.0f, (float)wd / (float)nch);
+          for (int k = 0; k < nch && (int)cs.size() < kMaxYrcChars; ++k) {
+            cs.push_back(lstart + wo + (int)(per * (float)k));
+            cd.push_back((int)per);
+          }
+        }
+        i = j;
+      } else i = re + 1;
+    }
+    if ((int)cs.size() > off) {
+      if (lines_out) lines_out->emplace_back(lstart, lineText);
+      YrcLineInfo inf;
+      inf.lineStart = lstart;
+      inf.off = off;
+      inf.cnt = (int)cs.size() - off;
+      li.push_back(inf);
+    }
+  }
+  return (int)cs.size();
+}
+
+static void krc_publish(const std::vector<int32_t> &cs, const std::vector<int32_t> &cd,
+                        const std::vector<YrcLineInfo> &li) {
+  g_yrc_ready.store(0);
+  int n = (int)cs.size(); if (n > kMaxYrcChars) n = kMaxYrcChars;
+  for (int i = 0; i < n; ++i) { g_yrc_cs[i] = cs[(size_t)i]; g_yrc_cd[i] = cd[(size_t)i]; }
+  int ln = (int)li.size(); if (ln > kMaxYrcLines) ln = kMaxYrcLines;
+  for (int i = 0; i < ln; ++i) g_yrc_li[i] = li[(size_t)i];
+  g_yrc_charCnt = n;
+  g_yrc_lineCnt = ln;
+  g_yrc_ready.store(ln > 0 ? 1 : 0);
+}
+
+bool kugou_try_krc(const std::string &title, const std::string &artist) {
+  if (title.empty()) return false;
+  std::string q = url_encode(title + " " + artist);
+  std::string js = jni_http_get("https://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword=" +
+                                q + "&duration=0&hash=");
+  if (js.empty()) { flog("krc: search empty"); return false; }
+  const auto cp = js.find("\"candidates\"");
+  const size_t scanFrom = (cp == std::string::npos) ? 0 : cp;
+  std::vector<std::pair<long long, std::string>> cands;   // id, accesskey
+  size_t sp = scanFrom;
+  while (cands.size() < 8) {
+    auto ip = js.find("\"id\":", sp);
+    if (ip == std::string::npos) break;
+    ip += 5;
+    std::string idv;
+    while (ip < js.size() && (isdigit((unsigned char)js[ip]) || js[ip] == '\"')) {
+      if (js[ip] != '\"') idv.push_back(js[ip]);
+      ++ip;
+    }
+    auto ap = js.find("\"accesskey\":\"", ip);
+    if (ap == std::string::npos) break;
+    ap += 13;
+    std::string ak;
+    for (size_t k = ap; k < js.size(); ++k) {
+      if (js[k] == '"') break;
+      ak.push_back(js[k]);
+    }
+    if (!idv.empty() && !ak.empty()) cands.emplace_back(strtoll(idv.c_str(), nullptr, 10), ak);
+    sp = ap + ak.size();
+    if (cands.size() >= 8) break;
+    sp = js.find("\"id\":", sp);
+    if (sp == std::string::npos) break;
+  }
+  if (cands.empty()) { flog("krc: no candidate"); return false; }
+  // 逐个尝试，取完整度最高的
+  std::vector<int32_t> bestCs, bestCd;
+  std::vector<YrcLineInfo> bestLi;
+  std::vector<std::pair<int, std::string>> bestLines;
+  for (auto &c : cands) {
+    std::string dl = jni_http_get("https://krcs.kugou.com/download?ver=1&client=mobi&id=" +
+                                  std::to_string(c.first) + "&accesskey=" + url_encode(c.second) +
+                                  "&fmt=krc&charset=utf8");
+    std::string b64c = json_str_field(dl, "content");
+    if (b64c.empty()) continue;
+    std::string raw2 = b64_decode(b64c);
+    if (raw2.size() < 12 || raw2.compare(0, 4, "krc1") != 0) continue;
+    static const unsigned char KQ_KEY2[16] = {0x40,0x47,0x61,0x77,0x5e,0x32,0x74,0x47,
+                                              0x51,0x36,0x31,0x2d,0xce,0xd2,0x6e,0x69};
+    std::vector<unsigned char> dec2(raw2.size() - 4);
+    for (size_t i = 0; i + 4 < raw2.size(); ++i)
+      dec2[i] = (unsigned char)raw2[i + 4] ^ KQ_KEY2[i % 16];
+    uLongf ol = 1u << 20;
+    std::vector<unsigned char> ob(ol);
+    if (uncompress(ob.data(), &ol, dec2.data(), (uLong)dec2.size()) != Z_OK) continue;
+    std::string kt((const char *)ob.data(), (size_t)ol);
+    std::vector<int32_t> cs, cd;
+    std::vector<YrcLineInfo> li;
+    std::vector<std::pair<int, std::string>> lns;
+    const int nch = krc_parse_to(kt, cs, cd, li, &lns);
+    if (nch > (int)bestCs.size()) {
+      bestCs = std::move(cs); bestCd = std::move(cd); bestLi = std::move(li);
+      bestLines = std::move(lns);
+    }
+    if (nch > 800) break;   // 足够完整，不用再试
+  }
+  if (bestCs.size() < 40) { flog("krc: all candidates too short (%zu)", bestCs.size()); return false; }
+  {
+    // 已有整行歌词时：逐字行数太少（残缺/用户上传版）就放弃，避免出现“部分逐字”更乱
+    size_t lrcN = 0;
+    { std::lock_guard<std::mutex> lk(g_lrc_mu); lrcN = g_lrc.size(); }
+    if (lrcN >= 10 && bestLi.size() * 100 < lrcN * 55) {
+      flog("krc: incomplete (%zu/%zu lines) -> keep estimation", bestLi.size(), lrcN);
+      return false;
+    }
+  }
+  krc_publish(bestCs, bestCd, bestLi);
+  flog("krc: published %zu lines, %zu chars (title=%s)", bestLi.size(), bestCs.size(), title.c_str());
+  // 网易云没有歌词时：用酷狗的行文本补歌词（文本 + 时间轴一次到位）
+  {
+    bool lrc_empty = false;
+    { std::lock_guard<std::mutex> lk(g_lrc_mu); lrc_empty = g_lrc.empty(); }
+    if (lrc_empty && bestLines.size() >= 8) {
+      std::vector<LrcLine> out;
+      out.reserve(bestLines.size());
+      for (auto &kv : bestLines) {
+        if (kv.second.empty()) continue;
+        LrcLine sl; sl.ms = kv.first; sl.text = kv.second;
+        out.push_back(sl);
+      }
+      if (out.size() >= 8) {
+        { std::lock_guard<std::mutex> lk(g_lrc_mu); g_lrc.swap(out); }
+        g_lyric_blank.store(false);
+        flog("krc: filled %zu lyric lines from kugou", g_lrc.size());
+      }
+    }
+  }
+  return true;
+}
+
+static std::string b64_decode(const std::string &in) {
+  static const int8_t T[256] = {
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+    52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+    -1,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,
+    15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+    -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+    41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+  std::string out;
+  int val = 0, bits = -8;
+  for (unsigned char c : in) {
+    if (T[c] == -1) continue;
+    val = (val << 6) | T[c];
+    bits += 6;
+    if (bits >= 0) { out += (char)((val >> bits) & 0xFF); bits -= 8; }
+  }
+  return out;
+}
+
+// 返回 true 时 out 为解密后的音频路径，title/artist/id 提供元数据
+bool ncm_decrypt_file(const std::string &inPath, std::string *outPath,
+                      std::string *title, std::string *artist, long long *musicId) {
+  std::FILE *f = fopen(inPath.c_str(), "rb");
+  if (!f) return false;
+  auto rd = [&](size_t n) {
+    std::string s(n, '\0');
+    size_t got = fread(&s[0], 1, n, f);
+    s.resize(got);
+    return s;
+  };
+  auto rd_u32 = [&]() -> uint32_t {
+    std::string b = rd(4);
+    if (b.size() < 4) return 0;
+    return (uint32_t)(unsigned char)b[0] | ((uint32_t)(unsigned char)b[1] << 8) |
+           ((uint32_t)(unsigned char)b[2] << 16) | ((uint32_t)(unsigned char)b[3] << 24);
+  };
+  std::string magic = rd(8);
+  if (magic.size() < 8 || magic.compare(0, 8, std::string("CTENFDAM")) != 0) { fclose(f); flog("ncm: bad magic"); return false; }
+  fseek(f, 2, SEEK_CUR);
+  uint32_t keyLen = rd_u32();
+  std::string keyData = rd(keyLen);
+  for (auto &c : keyData) c = (char)((unsigned char)c ^ 0x64);
+  static const unsigned char CORE_KEY[16] = {0x68,0x7A,0x48,0x52,0x41,0x6D,0x73,0x6F,0x35,0x6B,0x49,0x6E,0x62,0x61,0x78,0x57};
+  std::string keyPlain = aes_ecb_decrypt_str(keyData, CORE_KEY);
+  if (keyPlain.size() <= 17) { fclose(f); flog("ncm: key decrypt failed (%zu)", keyPlain.size()); return false; }
+  std::string key = keyPlain.substr(17);
+  // RC4 KSA
+  unsigned char S[256];
+  for (int i = 0; i < 256; ++i) S[i] = (unsigned char)i;
+  int j = 0;
+  for (int i = 0; i < 256; ++i) {
+    j = (j + S[i] + (unsigned char)key[(size_t)i % key.size()]) & 0xFF;
+    std::swap(S[i], S[j]);
+  }
+  // meta
+  uint32_t metaLen = rd_u32();
+  std::string format = "mp3";
+  if (metaLen) {
+    std::string metaData = rd(metaLen);
+    for (auto &c : metaData) c = (char)((unsigned char)c ^ 0x63);
+    std::string b64 = metaData.substr(22);
+    std::string enc = b64_decode(b64);
+    static const unsigned char META_KEY[16] = {0x23,0x31,0x34,0x6C,0x6A,0x6B,0x5F,0x21,0x5C,0x5D,0x26,0x30,0x55,0x3C,0x27,0x28};
+    std::string plain = aes_ecb_decrypt_str(enc, META_KEY);
+    if (plain.size() > 6) {
+      std::string json = plain.substr(6);
+      std::string t = json_str_field(json, "musicName");
+      std::string fmt = json_str_field(json, "format");
+      long long mid = json_ll_field(json, "musicId");
+      std::string ar;
+      auto ap = json.find("\"artist\":[[\"");
+      if (ap != std::string::npos) {
+        size_t q = ap + 12;
+        while (q < json.size() && json[q] != '"') ar += json[q++];
+      }
+      if (title) *title = t;
+      if (artist) *artist = ar;
+      if (musicId) *musicId = mid;
+      if (!fmt.empty()) format = fmt;
+      flog("ncm: meta title='%s' artist='%s' id=%lld fmt=%s", t.c_str(), ar.c_str(), mid, format.c_str());
+    }
+  }
+  fseek(f, 5, SEEK_CUR);
+  uint32_t imageSpace = rd_u32();
+  uint32_t imageSize = rd_u32();
+  if (imageSize) fseek(f, (long)imageSize, SEEK_CUR);
+  fseek(f, (long)imageSpace - (long)imageSize, SEEK_CUR);
+  // 输出路径
+  std::string base = inPath;
+  size_t slash = base.rfind('/');
+  if (slash != std::string::npos) base = base.substr(slash + 1);
+  size_t dot = base.rfind('.');
+  if (dot != std::string::npos) base = base.substr(0, dot);
+  std::string dir = g_data_dir + "/ncm_cache";
+  system(("mkdir -p \"" + dir + "\"").c_str());
+  std::string out = dir + "/" + base + "." + format;
+  std::FILE *of = fopen(out.c_str(), "wb");
+  if (!of) { fclose(f); flog("ncm: cannot write %s", out.c_str()); return false; }
+  // 流解密（ncmdump 的 modified RC4：stream[i] = S[(S[i]+S[(i+S[i])&0xff])&0xff]，从索引 1 开始重复）
+  unsigned char stream[256];
+  for (int i = 0; i < 256; ++i) stream[i] = S[(S[i] + S[(i + S[i]) & 0xFF]) & 0xFF];
+  std::string buf(65536, '\0');
+  size_t pos = 1;  // ncmdump 的 stream[1:]
+  size_t n;
+  while ((n = fread(&buf[0], 1, buf.size(), f)) > 0) {
+    for (size_t k = 0; k < n; ++k) {
+      buf[k] = (char)((unsigned char)buf[k] ^ stream[pos & 0xFF]);
+      ++pos;
+    }
+    fwrite(buf.data(), 1, n, of);
+  }
+  fclose(of);
+  fclose(f);
+  *outPath = out;
+  flog("ncm: decrypted -> %s", out.c_str());
+  return true;
+}
+
+void play_local_ncm(const std::string &path) {
+  g_lyric_reset.store(true);
+  g_song_serial.fetch_add(1);
+  g_audio_finished.store(false);
+  std::thread([path] {
+    std::string out;
+    std::string title, artist;
+    long long mid = 0;
+    if (!ncm_decrypt_file(path, &out, &title, &artist, &mid)) return;
+    g_local_audio_path = out;
+    g_stream_mode.store(false);
+    if (mid > 0) {
+      std::string trans;
+      std::string lyr = fetch_netease_lyric(mid, &trans);
+      if (!lyr.empty()) parse_lrc_text(lyr);
+      if (!trans.empty()) parse_trans_text(trans);
+      flog("ncm: lyric by id=%lld", mid);
+      request_cover(mid);
+      if (g_yrc_ready.load() == 0) kugou_try_krc(title, artist);
+    } else if (!title.empty()) {
+      std::string q = url_encode(title + " " + artist);
+      std::string js = jni_http_get("https://music.163.com/api/search/get/web?s=" + q + "&type=1&offset=0&limit=1");
+      long long id = json_ll_field(js, "id");
+      if (id > 0) {
+        std::string trans;
+        std::string lyr = fetch_netease_lyric(id, &trans);
+        if (!lyr.empty()) parse_lrc_text(lyr);
+        if (!trans.empty()) parse_trans_text(trans);
+      }
+    }
+    g_audio_started.store(false);
+    g_paused.store(false);
+    g_pos_ms.store(0);
+    g_switch_req.store(g_song_idx.load() >= 0 ? g_song_idx.load() : 0);
+    g_audio_cmd.store(2);
+    {
+      extern std::atomic<bool> g_audio_thread_alive;
+      extern void audio_thread();
+      if (!g_audio_thread_alive.load()) std::thread(audio_thread).detach();
+    }
+    {
+      std::string t = title;
+      if (!artist.empty()) t += " - " + artist;
+      if (t.empty()) {
+        t = out;
+        size_t sl = t.rfind('/'); if (sl != std::string::npos) t = t.substr(sl + 1);
+        size_t dt2 = t.rfind('.'); if (dt2 != std::string::npos) t = t.substr(0, dt2);
+      }
+      set_now_title(t);
+    }
+    flog("ncm: play %s", out.c_str());
+  }).detach();
+}
+
+struct LSlot {
+  std::string text;
+  float x = 0, y = 0, z = 0;
+  float bx = 1, by = 0, bz = 0;    // 3D 基线方向（单位向量）
+  float scale = 1.0f;
+  float phase = 0.0f;
+  int start_ms = 0, end_ms = 0;
+  int est_ms = 0;                   // 估算演唱时长（用于逐字高亮进度）
+  bool active = false;
+};
+
+void draw_loop() {
+  uint64_t n = 0;
+  bool anchor_set = false, auto_paused = false;
+  LSlot cur, prev;
+  static size_t last_idx = (size_t)-1;
+  int invalid_since = 0;
+  bool in_world_local = false;
+  std::srand((unsigned)std::chrono::steady_clock::now().time_since_epoch().count());
+  while (g_running.load(std::memory_order_relaxed)) {
+    if (!g_module_id.empty()) {
+      auto s = pl::modmenu::getHudSurfaceSize();
+      std::vector<pl::modmenu::DrawCommand> cmds;
+      if (s.width > 0) {
+        CameraSnapshot cs{};
+        const int now_ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        const float now_s = now_ms / 1000.0f;
+        {
+          extern std::atomic<bool> g_audio_thread_alive;
+          if (g_audio_finished.load() && !g_audio_thread_alive.load()) {
+            g_audio_finished.store(false);
+            const int lc = g_local_cur.load();
+            const int pm = g_play_mode.load();
+            int lc2 = lc;
+            if (!g_local_tracks.empty() && lc2 >= (int)g_local_tracks.size()) lc2 = 0;
+            if (!g_local_tracks.empty() && lc2 >= 0) {
+              const int lc = lc2;
+              const int n = (int)g_local_tracks.size();
+              int nx = lc + 1;
+              if (pm == 1) nx = lc;                                   // 单曲循环
+              else if (pm == 2) { nx = std::rand() % n; }             // 随机
+              nx %= n;
+              flog("auto: next local idx=%d (mode=%d)", nx, pm);
+              play_local_track(nx);
+            } else {
+              int nx = g_song_idx.load() + 1;
+              if (pm == 1) nx = g_song_idx.load();
+              else if (pm == 2) nx = std::rand() % kSongCount;
+              g_switch_req.store(nx % kSongCount);
+              flog("auto: next playlist (mode=%d)", pm);
+            }
+          }
+        }
+        static int last_serial = 0;
+        const int serial_now = g_song_serial.load();
+        if (serial_now != last_serial) {
+          last_serial = serial_now;
+          prev = LSlot{};
+          cur = LSlot{};
+          last_idx = (size_t)-1;
+          anchor_set = false;
+          g_lyric_blank.store(true);
+        }
+        if (g_lyric_reset.exchange(false)) {
+          { std::lock_guard<std::mutex> lk(g_trans_mu); g_trans_lines.clear(); }
+          { std::lock_guard<std::mutex> lk(g_lrc_mu); g_lrc.clear(); }
+          g_yrc_ready.store(0);
+          g_lyric_blank.store(true);
+          prev = LSlot{};
+          cur = LSlot{};
+          last_idx = (size_t)-1;
+          anchor_set = false;
+        }
+        if (s.width == 0 && g_in_world.load()) {
+          if (g_in_world.exchange(false)) {
+            flog("world: hud gone -> stop music");
+            if (g_audio_started.load() && !g_paused.load()) {
+              g_audio_cmd.store(1);
+              auto_paused = true;
+              flog("auto stop on hud gone");
+            }
+          }
+        }
+        if (!read_camera(cs)) {
+          if (invalid_since == 0) invalid_since = now_ms;
+          if (now_ms - invalid_since > 2000) {
+            if (g_in_world.exchange(false)) {
+              flog("world: left -> stop music");
+              // 回到标题/退出世界：停止播放（相机持续失效 2 秒才判定，切维度不会误停）
+              if (g_audio_started.load() && !g_paused.load()) {
+                g_audio_cmd.store(1);
+                auto_paused = true;
+                flog("auto stop on world exit");
+              }
+            }
+            anchor_set = false;
+            last_idx = (size_t)-1;
+            cur.active = prev.active = false;
+          }
+        } else {
+          invalid_since = 0;
+          if (!g_in_world.load() && g_inst.load()) { g_in_world.store(true); flog("world: entered"); }
+
+          const float cx = cs.world[12], cy = cs.world[13], cz = cs.world[14];
+          int pos = g_pos_ms.load();
+          if (pos < 0) pos = now_ms % 1000000;
+          pos += g_lyric_sync_ms.load();   // 歌词同步校准
+          if (pos < 0) pos = 0;
+
+          {
+            static uint64_t dbg_n = 0;
+            static int dbg_last_pos = -999;
+            if (++dbg_n % 120 == 0 && std::abs(pos - dbg_last_pos) > 300) {
+              dbg_last_pos = pos;
+              flog("lyr: pos=%d idx=%ld lines=%zu blank=%d started=%d paused=%d",
+                   pos, (long)(g_lrc.empty() ? -1 : (long long)lrc_index(pos)), g_lrc.size(),
+                   (int)g_lyric_blank.load(), (int)g_audio_started.load(), (int)g_paused.load());
+            }
+          }
+          {
+          std::string curText; int curMs = 0; int nextMs = 0; size_t lrcSize = 0;
+          size_t curIdx = (size_t)-1;
+          {
+            std::lock_guard<std::mutex> lk(g_lrc_mu);
+            lrcSize = g_lrc.size();
+            if (lrcSize > 0) {
+              // 整句提前 260ms 出现：让观众先看到词再唱到（逐字高亮仍按真实时间）
+              curIdx = lrc_index_nolock(pos + g_line_lead.load());
+              if (curIdx != (size_t)-1) {
+                curText = g_lrc[curIdx].text;
+                curMs = g_lrc[curIdx].ms;
+                nextMs = (curIdx + 1 < lrcSize) ? g_lrc[curIdx + 1].ms : 0;
+              }
+            }
+          }
+          if (lrcSize > 0) {
+            const size_t idx = curIdx;
+            if (idx == (size_t)-1) {
+              // 还没到第一句（或间奏空白）：清空当前显示
+              if (cur.active) { last_idx = (size_t)-1; cur = LSlot{}; prev = LSlot{}; }
+            } else if (idx != last_idx) {
+              last_idx = idx;
+              prev = cur;
+              // 间奏后不要显示上一句残影（间隔过大直接丢弃 prev）
+              if (curMs - prev.start_ms > 1500) prev = LSlot{};
+              cur = LSlot{};
+              cur.text = curText;
+              cur.start_ms = curMs;
+              if (g_show_flash.load()) build_flash(cur.text, cur.start_ms, s.width, s.height);
+              {
+                // 估算这句实际唱完的时间：字数 * 300ms + 1s
+                size_t chars_n = 0;
+                for (unsigned char ch : cur.text) if ((ch & 0xC0) != 0x80) ++chars_n;
+                int est = (int)(chars_n * (size_t)g_pace_ms.load() + 250);
+                if (est < 1000) est = 1000;
+                if (est > 15000) est = 15000;
+                cur.est_ms = est;
+                const int next_start = nextMs > 0 ? nextMs : cur.start_ms + est;
+                // 只有下一句离得非常远（真间奏）才提前清空，慢歌不误杀
+                if (next_start - cur.start_ms > est * 2)
+                  cur.end_ms = cur.start_ms + est;
+                else
+                  cur.end_ms = next_start;
+                if (cur.text.empty()) cur.end_ms = cur.start_ms;   // 空白标记行：立刻清空
+              }
+              const float fx = -cs.world[8], fy = -cs.world[9], fz = -cs.world[10];
+              const float yaw0 = std::atan2(fx, fz);
+              const float pitch0 = std::asin(std::fmax(-1.0f, std::fmin(1.0f, fy)));
+              const float yaw = yaw0 + ((std::rand() % 61) - 30) * 0.0174533f;
+              const float pitch = std::fmax(-1.0f, std::fmin(1.0f,
+                  pitch0 + ((std::rand() % 25) - 12) * 0.0174533f));
+              static const float kPosDist[3] = {-1.6f, 0.0f, 2.2f};
+              static const float kPosH[3] = {0.8f, 0.0f, -1.0f};
+              const int posIdx = g_lyric_pos.load() % 3;
+              const float dist = 6.0f + (float)(std::rand() % 4) + kPosDist[posIdx];
+              const float dx = std::sin(yaw) * std::cos(pitch);
+              const float dy = std::sin(pitch);
+              const float dz = std::cos(yaw) * std::cos(pitch);
+              cur.x = cx + dx * dist;
+              cur.y = cy + dy * dist + 0.25f + kPosH[posIdx];
+              cur.z = cz + dz * dist;
+              // 随机 3D 倾斜基线（平面内倾斜 + 纵深倾斜）
+              const float a = ((std::rand() % 7) - 3) * 0.0174533f;
+              const float b = ((std::rand() % 9) - 4) * 0.0174533f;
+              const float Rx = cs.world[0], Ry = cs.world[1], Rz = cs.world[2];
+              const float Ux = cs.world[4], Uy = cs.world[5], Uz = cs.world[6];
+              const float Fx = -cs.world[8], Fy = -cs.world[9], Fz = -cs.world[10];
+              float bxv = Rx * std::cos(a) + Ux * std::sin(a) + Fx * std::sin(b);
+              float byv = Ry * std::cos(a) + Uy * std::sin(a) + Fy * std::sin(b);
+              float bzv = Rz * std::cos(a) + Uz * std::sin(a) + Fz * std::sin(b);
+              const float len = std::sqrt(bxv * bxv + byv * byv + bzv * bzv);
+              if (len > 1e-4f) { cur.bx = bxv / len; cur.by = byv / len; cur.bz = bzv / len; }
+              cur.scale = 0.90f + (float)(std::rand() % 21) / 100.0f;
+              cur.phase = (float)(std::rand() % 628) / 100.0f;
+              cur.active = true;
+              anchor_set = true;
+              g_world_ready.store(true);
+              flog("line %zu anchor=(%.2f,%.2f,%.2f) tilt(a=%.1f b=%.1f)",
+                   idx, cur.x, cur.y, cur.z, a * 57.2958f, b * 57.2958f);
+            }
+          }
+          }
+          if (!anchor_set && !g_lyric_blank.load()) {
+            cur.text = "Dango Music";
+            cur.x = cx; cur.y = cy + 0.6f; cur.z = cz;
+            cur.start_ms = 0; cur.end_ms = 999999; cur.active = true;
+            anchor_set = true;
+          }
+
+          uint32_t th_sung = 0x6FE7FFu, th_glow = 0x00FFD0u, th_ung = 0xF2F2F2u, th_tr = 0xBFE9DFu;
+          const bool th_rainbow = g_lyric_theme.load() == 6;
+          switch (g_lyric_theme.load()) {
+            case 1: th_sung = 0xFF9BD2u; th_glow = 0xFF6EC7u; th_ung = 0xF7EAF5u; th_tr = 0xFFD1E8u; break;
+            case 2: th_sung = 0xFFC46Bu; th_glow = 0xFF9E3Du; th_ung = 0xFFF6E6u; th_tr = 0xFFD9A8u; break;
+            case 3: th_sung = 0x7BFFC4u; th_glow = 0x2FE08Fu; th_ung = 0xF0FFF8u; th_tr = 0xB8F5D9u; break;
+            case 4: th_sung = 0xFFFFFFu; th_glow = 0xAAAAAAu; th_ung = 0xF2F2F2u; th_tr = 0xC8C8C8u; break;
+            case 5: th_sung = 0xFFE9DCu; th_glow = 0xFFC9A8u; th_ung = 0xF7E1D7u; th_tr = 0x803D66u; break;
+            default: break;
+          }
+          // 每槽弹簧偏移（维持 stayOnScreen / 近似 above-ground）
+          static std::mutex s_off_mu;
+          static std::unordered_map<long long, std::pair<float,float>> s_offs;
+          static std::unordered_map<long long, std::pair<float,float>> s_tilts;  // angle, velocity
+          static float s_last_t = 0.0f;
+          auto render_slot = [&](const LSlot &slot, float alpha, float rise, float sc,
+                                 bool allow_highlight, bool dim) {
+            if (!slot.active || alpha <= 0.01f) return;
+            struct Ch { const char *p; int len; float w; };
+            std::vector<Ch> chars;
+            float units = 0;
+            for (const char *p = slot.text.c_str(); *p;) {
+              unsigned char c = (unsigned char)*p;
+              int len = 1; float w = 0.55f;
+              if (c >= 0xF0) { len = 4; w = 1.0f; }
+              else if (c >= 0xE0) { len = 3; w = 1.0f; }
+              else if (c >= 0xC0) { len = 2; w = 0.85f; }
+              chars.push_back({p, len, w});
+              units += w; p += len;
+            }
+            const int nchars = (int)chars.size();
+            float frac = 0.0f;
+            if (allow_highlight) {
+              // 分母取 min(下一句间隔, 估算演唱时长)：让高亮跟“唱”同步，
+              // 而不是跟两句之间的间隔同步（间隔往往比唱得长/短）
+              float d = (float)(slot.end_ms - slot.start_ms);
+              if (slot.est_ms > 0 && (float)slot.est_ms < d) d = (float)slot.est_ms;
+              frac = d > 1.0f ? (float)(pos - slot.start_ms) / d : 0.0f;
+              frac = std::fmax(0.0f, std::fmin(1.0f, frac));
+            }
+            // 逐字时间：只读固定数组，不加锁不分配
+            int yrcOff = -1, yrcCnt = 0;
+            if (allow_highlight && g_yrc_ready.load() == 1) {
+              int bestDiff = 1000000;
+              for (int li = 0; li < g_yrc_lineCnt; ++li) {
+                const int dd2 = std::abs(g_yrc_li[li].lineStart - slot.start_ms);
+                if (dd2 < bestDiff) { bestDiff = dd2; yrcOff = g_yrc_li[li].off; yrcCnt = g_yrc_li[li].cnt; }
+              }
+              if (bestDiff > 700) { yrcOff = -1; yrcCnt = 0; }
+            }
+            auto cpAt = [&](int i) -> float {
+              if (yrcOff >= 0 && i >= 0 && i < yrcCnt && yrcOff + i < kMaxYrcChars) {
+                const float st2 = (float)g_yrc_cs[yrcOff + i];
+                const float du2 = std::fmax(1.0f, (float)g_yrc_cd[yrcOff + i]);
+                // 提前 150ms：补偿播放器位置回报的滞后，让高亮跟上嘴
+                return std::fmax(0.0f, std::fmin(1.0f, ((float)pos + 150.0f - st2) / du2));
+              }
+              return std::fmax(0.0f, std::fmin(1.0f, frac * (float)nchars - (float)i));
+            };
+            float world_per_unit = 0.40f * slot.scale * sc * ((float)g_lyric_scale.load() / 100.0f);
+            // 每帧从当前相机计算文字基线（billboard），避免缓存基向量在服务器世界退化导致叠字
+            float bbx = 0.0f, bby = 0.0f, bbz = 0.0f, bby2 = 0.0f, bbx2 = 0.0f, bbz2 = 0.0f;
+            {
+              float rx = cs.world[0], ry = cs.world[1], rz = cs.world[2];
+              float ux = cs.world[4], uy = cs.world[5], uz = cs.world[6];
+              auto nrm = [](float &ax, float &ay, float &az) {
+                const float len = std::sqrt(ax * ax + ay * ay + az * az);
+                if (!(len > 1e-4f) || !std::isfinite(len)) { ax = 1; ay = 0; az = 0; return; }
+                ax /= len; ay /= len; az /= len;
+              };
+              nrm(rx, ry, rz);
+              nrm(ux, uy, uz);
+              const float tiltA = std::sin(slot.phase * 1.7f) * 0.05f;
+              bbx = rx + ux * tiltA; bby = ry + uy * tiltA; bbz = rz + uz * tiltA;
+              bbx2 = ux - rx * tiltA; bby2 = uy - ry * tiltA; bbz2 = uz - rz * tiltA;
+              nrm(bbx, bby, bbz);
+              nrm(bbx2, bby2, bbz2);
+            }
+            // 单行自适应：句子太长时缩小字号，保证不出屏
+            {
+              float sxm = 0, sym = 0, dm = 0;
+              if (project_point(cs, slot.x, slot.y + rise, slot.z, s.width, s.height, sxm, sym, dm) && dm > 1.0f) {
+                const float px_per_world_c = (cs.proj[5] * s.height * 0.5f) / dm;
+                const float lineW = units * world_per_unit * px_per_world_c;
+                const float limit = s.width * 0.82f;
+                if (lineW > limit && lineW > 1.0f) {
+                  float k = limit / lineW;
+                  if (k < 0.42f) k = 0.42f;
+                  world_per_unit *= k;
+                }
+              }
+            }
+            // 长句拆两行
+            int rows = 1, split = nchars;
+            // 长句自动换行（开关控制）
+            float rowUnits[2] = {0, 0};
+            for (int k = 0; k < nchars; ++k) rowUnits[k < split ? 0 : 1] += chars[(size_t)k].w;
+            // 弹簧偏移：屏幕空间越界拉回
+            float offx = 0.0f, offy = 0.0f;
+            {
+              float sx0 = 0, sy0 = 0, depth0 = 0;
+              if (project_point(cs, slot.x, slot.y + rise, slot.z, s.width, s.height, sx0, sy0, depth0)) {
+                const float mx = s.width * 0.10f, my = s.height * 0.14f;
+                float tx = 0.0f, ty = 0.0f;
+                if (sx0 < mx) tx = mx - sx0;
+                else if (sx0 > s.width - mx) tx = (s.width - mx) - sx0;
+                if (sy0 < my) ty = my - sy0;
+                else if (sy0 > s.height - my) ty = (s.height - my) - sy0;
+                // 只在“接近边缘”时轻拉；离得远说明镜头转开了，不硬拽（否则整行会平移出画面）
+                if (std::fabs(tx) > s.width * 0.22f) tx = 0.0f;
+                if (std::fabs(ty) > s.height * 0.22f) ty = 0.0f;
+                tx = std::fmax(-s.width * 0.25f, std::fmin(s.width * 0.25f, tx));
+                ty = std::fmax(-s.height * 0.25f, std::fmin(s.height * 0.25f, ty));
+                const float dt = std::fmax(0.0f, std::fmin(0.1f, now_s - s_last_t));
+                std::lock_guard<std::mutex> lk(s_off_mu);
+                if (n % 600 == 0) {   // 每 10 秒清理 2 分钟前的旧槽位
+                  for (auto it2 = s_offs.begin(); it2 != s_offs.end();) {
+                    if (it2->first < (long long)slot.start_ms - 120000) it2 = s_offs.erase(it2);
+                    else ++it2;
+                  }
+                  for (auto it2 = s_tilts.begin(); it2 != s_tilts.end();) {
+                    if (it2->first < (long long)slot.start_ms - 120000) it2 = s_tilts.erase(it2);
+                    else ++it2;
+                  }
+                }
+                auto &st = s_offs[(long long)slot.start_ms];
+                const float k2 = std::fmin(1.0f, dt * 22.0f);
+                st.first += (tx - st.first) * k2;
+                st.second += (ty - st.second) * k2;
+                offx = st.first; offy = st.second;
+              }
+            }
+            // Dango 式：倾斜角用弹簧回正到 0（生成时略歪，慢慢扶正）
+            float tilt = 0.0f;
+            {
+              const float dt = std::fmax(0.0f, std::fmin(0.1f, now_s - s_last_t));
+              std::lock_guard<std::mutex> lk(s_off_mu);
+              auto it = s_tilts.find((long long)slot.start_ms);
+              if (it == s_tilts.end()) {
+                const float rnd0 = (float)((slot.start_ms * 2654435761u >> 8) & 0xFF) / 255.0f;
+                it = s_tilts.emplace((long long)slot.start_ms,
+                                     std::make_pair((rnd0 * 2.0f - 1.0f) * 0.05f, 0.0f)).first;
+              }
+              float &ang = it->second.first;
+              // 稳定的指数衰减（避免弹簧显式积分在掉帧时过冲）
+              ang *= std::exp(-dt * 5.0f);
+              if (std::fabs(ang) < 1e-4f) ang = 0.0f;
+              tilt = ang + 0.012f * std::sin(now_s * 0.7f + slot.phase);
+            }
+            int idxc = 0;
+            float px0 = 0, py0 = 0;
+            for (int row = 0; row < rows; ++row) {
+              const int rs = row == 0 ? 0 : split;
+              const int re = row == 0 ? split : nchars;
+              float cursor = -rowUnits[row] * 0.5f;
+              for (int k = rs; k < re; ++k) {
+                const Ch &chd = chars[(size_t)k];
+                static const float kLetterSp[3] = {0.95f, 1.12f, 1.32f};
+                const float ls = kLetterSp[g_lyric_spacing.load() % 3];
+                const float cu = (cursor + chd.w * 0.5f) * ls;
+                const float wx = slot.x + bbx * cu * world_per_unit + 0.04f * std::sin(now_s * 0.8f + slot.phase);
+                const float wy = slot.y + bby * cu * world_per_unit + rise +
+                                 0.03f * std::sin(now_s * 1.1f + slot.phase);
+                const float wz = slot.z + bbz * cu * world_per_unit;
+                float sx, sy, depth;
+                if (project_point(cs, wx, wy, wz, s.width, s.height, sx, sy, depth)) {
+                  const float px_per_world = (cs.proj[5] * s.height * 0.5f) / depth;
+                  const float glyph = world_per_unit * px_per_world;
+                  if (glyph > 3.0f && glyph < 800.0f) {
+                    sx += offx; sy += offy;
+                    {
+                      const bool sung0 = !allow_highlight || (cpAt(idxc) > 0.02f);
+                      if (sung0)
+                        sy += tilt * ((float)idxc - (float)nchars * 0.5f) * glyph * 0.30f;
+                    }
+                    { static const float kRowGap[3] = {1.05f, 1.40f, 1.90f}; if (row > 0) sy += glyph * kRowGap[g_lyric_spacing.load() % 3]; }
+                    const float gx = sx - glyph * chd.w * 0.5f;
+                    const float gy = sy - glyph * 0.55f;
+                    const uint32_t af = (uint32_t)(std::fmax(0.0f, std::fmin(1.0f, alpha)) * 255.0f + 0.5f);
+                    uint32_t a_glow1 = af / 8, a_glow2 = af / 5;
+                    if (allow_highlight && (pos - slot.start_ms) < 160) { a_glow1 = af / 3; a_glow2 = af / 2; }
+                    const int style = g_lyric_style.load();
+                    const bool sung = allow_highlight && (cpAt(idxc) > 0.02f);
+                    uint32_t rgb = sung ? th_sung : th_ung;
+                    if (allow_highlight && !dim) {
+                      const float k3 = cpAt(idxc);
+                      const int r0 = (th_ung >> 16) & 0xFF, g0 = (th_ung >> 8) & 0xFF, b0 = th_ung & 0xFF;
+                      const int r1 = (th_sung >> 16) & 0xFF, g1 = (th_sung >> 8) & 0xFF, b1 = th_sung & 0xFF;
+                      rgb = ((uint32_t)(r0 + (r1 - r0) * k3) << 16) | ((uint32_t)(g0 + (g1 - g0) * k3) << 8) |
+                            (uint32_t)(b0 + (b1 - b0) * k3);
+                    }
+                    if (dim) rgb = 0xC8C8C8u;
+                    std::string_view ch(chd.p, (size_t)chd.len);
+                    float gx2 = gx, gy2 = gy, glyph2 = glyph;
+                    uint32_t a_glow1b = a_glow1, a_glow2b = a_glow2;
+                    uint32_t glow_rgb = th_glow;
+                    if (th_rainbow) {
+                      const float hue = fmodf(now_s * 0.28f + (float)idxc * 0.045f + slot.phase * 0.1f, 1.0f);
+                      const float h6 = hue * 6.0f;
+                      const int hi = (int)h6;
+                      const float f2 = h6 - (float)hi;
+                      const float v = 0.95f, s2 = 0.85f;
+                      float r = 0, g = 0, b = 0;
+                      const float p2 = v * (1 - s2), q = v * (1 - s2 * f2), t2 = v * (1 - s2 * (1 - f2));
+                      switch (hi % 6) {
+                        case 0: r=v; g=t2; b=p2; break;
+                        case 1: r=q; g=v; b=p2; break;
+                        case 2: r=p2; g=v; b=t2; break;
+                        case 3: r=p2; g=q; b=v; break;
+                        case 4: r=t2; g=p2; b=v; break;
+                        default: r=v; g=p2; b=q; break;
+                      }
+                      rgb = (((uint32_t)(r*255)) << 16) | (((uint32_t)(g*255)) << 8) | (uint32_t)(b*255);
+                    }
+                    if (style == 1) {
+                      // 波浪：明显上下波动 + 轻微左右摆动
+                      if (!allow_highlight || sung) {
+                        const float ph = now_s * 3.4f + idxc * 0.75f;
+                        gy2 += std::sin(ph) * glyph * 0.30f;
+                        gx2 += std::sin(ph * 0.5f) * glyph * 0.05f;
+                        glyph2 *= 1.0f + 0.05f * std::sin(ph + 1.2f);
+                      }
+                    } else if (style == 2) {
+                      // 呼吸：整行缩放 + 明暗 + 辉光一起呼吸
+                      const float br = 0.5f + 0.5f * std::sin(now_s * 1.6f);
+                      const float breath = 1.0f + 0.18f * (br - 0.5f) * 2.0f;
+                      const float bgx = gx2, bgy = gy2;
+                      glyph2 *= breath;
+                      gx2 = bgx - (glyph2 - glyph) * chd.w * 0.5f;
+                      gy2 = bgy - (glyph2 - glyph) * 0.55f;
+                      a_glow1b = (uint32_t)((float)af / 8.0f * (0.35f + 1.3f * br));
+                      a_glow2b = (uint32_t)((float)af / 5.0f * (0.35f + 1.1f * br));
+                      glow_rgb = 0x00FFE0u;
+                    } else if (style == 3) {
+                      // 弹跳：新字放大 + 从下方弹起 + 快速回弹
+                      if (allow_highlight) {
+                        const float cp3 = cpAt(idxc);
+                        if (cp3 > 0.0f && cp3 < 1.0f) {
+                          const float k3 = 1.0f - cp3;
+                          const float e = k3 * k3;
+                          glyph2 = glyph * (1.0f + 0.85f * e);
+                          gx2 = sx - glyph2 * chd.w * 0.5f;
+                          gy2 = sy - glyph2 * 0.55f + glyph * 0.9f * e;
+                        }
+                      }
+                    } else if (style == 4) {
+                      // 扫光：一道亮白扫过，扫到处明显提亮 + 辉光
+                      if (allow_highlight) {
+                        const float k3 = cpAt(idxc);
+                        const int r0 = 0xF2, g0 = 0xF2, b0 = 0xF2;
+                        const int r1 = 0x6F, g1 = 0xE7, b1 = 0xFF;
+                        const uint32_t rr = (uint32_t)(r0 + (r1 - r0) * k3);
+                        const uint32_t gg = (uint32_t)(g0 + (g1 - g0) * k3);
+                        const uint32_t bb = (uint32_t)(b0 + (b1 - b0) * k3);
+                        rgb = (rr << 16) | (gg << 8) | bb;
+                        const float sweep = std::sin(now_s * 2.2f) * 0.5f + 0.5f;   // 扫描位置 0..1
+                        const float dist = std::fabs((float)idxc / std::fmax(1.0f, (float)nchars) - sweep);
+                        if (dist < 0.22f) {
+                          const float inten = 1.0f - dist / 0.22f;
+                          a_glow1b = (uint32_t)(af / 3 * (0.3f + inten));
+                          a_glow2b = (uint32_t)(af / 2 * (0.3f + inten));
+                          glow_rgb = 0xFFFFFFu;
+                          glyph2 *= 1.0f + 0.12f * inten;
+                        }
+                      }
+                    } else if (style == 6) {
+                      // Folia：沿字亮度渐变 + 柔和前缘 + 纵向淡出 + 额外辉光
+                      const float along = (nchars > 1) ? (float)idxc / (float)(nchars - 1) : 0.0f;
+                      float bright;
+                      if (along < 0.68f) bright = 1.0f - 0.08f * (along / 0.68f);
+                      else bright = 0.92f - 0.20f * ((along - 0.68f) / 0.32f);
+                      if (allow_highlight) {
+                        const float local6 = cpAt(idxc);
+                        // 已唱前沿柔和变暗（模拟 uSoftness 前缘）
+                        if (local6 >= -0.55f && local6 <= 0.15f) {
+                          const float k6 = (local6 + 0.55f) / 0.7f;
+                          bright *= 0.92f + 0.08f * k6;
+                        }
+                        if (local6 > 0.15f) bright *= 0.72f;
+                      }
+                      const int rb = (int)(((rgb >> 16) & 0xFF) * bright);
+                      const int gb = (int)(((rgb >> 8) & 0xFF) * bright);
+                      const int bb2 = (int)((rgb & 0xFF) * bright);
+                      rgb = ((uint32_t)rb << 16) | ((uint32_t)gb << 8) | (uint32_t)bb2;
+                      // 纵向淡出（屏幕上下边缘）
+                      {
+                        const float vf = std::fmin(1.0f, std::fmin(sy / (s.height * 0.16f),
+                                                                  (s.height - sy) / (s.height * 0.16f)));
+                        if (vf < 1.0f) glyph2 *= 1.0f;   // 尺寸不变
+                        if (vf < 1.0f) { a_glow1b = (uint32_t)(a_glow1b * vf); }
+                      }
+                      a_glow1b = (uint32_t)((float)af * 0.30f);
+                      a_glow2b = (uint32_t)((float)af * 0.18f);
+                      glow_rgb = th_glow;
+                    } else if (style == 5) {
+                      // 抖动：随机位移 + 大小抖动 + 泛光
+                      const float frame = floorf(now_s * 8.0f);
+                      auto hrand = [](float a2, float b2, float c2) {
+                        uint32_t x = (uint32_t)(a2 * 374761393.0f) ^ (uint32_t)(b2 * 668265263.0f) ^ (uint32_t)(c2 * 2147483647.0f);
+                        x = (x ^ (x >> 13)) * 1274126177u;
+                        return (float)((x ^ (x >> 16)) & 0xFFFF) / 65535.0f * 2.0f - 1.0f;
+                      };
+                      const float rx = hrand(frame, (float)idxc, slot.phase);
+                      const float ry = hrand(frame + 0.37f, (float)idxc * 1.7f, slot.phase);
+                      const float rs = hrand(frame + 0.71f, (float)idxc * 2.3f, slot.phase);
+                      if (!allow_highlight || sung) {
+                        gx2 += rx * glyph * 0.32f;
+                        gy2 += ry * glyph * 0.32f;
+                        glyph2 *= (1.0f + rs * 0.18f);
+                        if (frame != 0.0f) { a_glow1b = af / 4; a_glow2b = af / 3; }
+                      }
+                    }
+                    cmds.push_back(text(ch, gx2 - glyph2 * 0.05f, gy2 + glyph2 * 0.05f, glyph2,
+                                        ((af / 2) << 24) | 0x000000u));
+                    cmds.push_back(text(ch, gx2 + glyph2 * 0.05f, gy2 - glyph2 * 0.05f, glyph2,
+                                        ((af / 3) << 24) | 0x00101010u));
+                    cmds.push_back(text(ch, gx2 - glyph2 * 0.06f, gy2 - glyph2 * 0.06f, glyph2 * 1.14f,
+                                        (a_glow1b << 24) | glow_rgb));
+                    cmds.push_back(text(ch, gx2 - glyph2 * 0.03f, gy2 - glyph2 * 0.03f, glyph2 * 1.06f,
+                                        (a_glow2b << 24) | 0x00C8B0u));
+                    if (g_glow_strong.load() && !dim) {
+                      cmds.push_back(text(ch, gx2 - glyph2 * 0.09f, gy2 - glyph2 * 0.09f, glyph2 * 1.30f,
+                                          ((af / 3) << 24) | glow_rgb));
+                      cmds.push_back(text(ch, gx2 - glyph2 * 0.14f, gy2 - glyph2 * 0.14f, glyph2 * 1.48f,
+                                          ((af / 6) << 24) | glow_rgb));
+                    }
+                    uint32_t af2 = af;
+                    if (style == 6) {
+                      const float vf = std::fmin(1.0f, std::fmin(sy / (s.height * 0.18f),
+                                                                (s.height - sy) / (s.height * 0.18f)));
+                      af2 = (uint32_t)((float)af * std::fmax(0.0f, std::fmin(1.0f, vf)));
+                    }
+                    cmds.push_back(text(ch, gx2, gy2, glyph2, (af2 << 24) | rgb));
+                    if (idxc == 0) { px0 = sx; py0 = sy; }
+                  }
+                }
+                cursor += chd.w;
+                ++idxc;
+              }
+            }
+            {
+              std::lock_guard<std::mutex> lk(s_off_mu);
+              s_last_t = now_s;
+            }
+            if (n < 3 || n % 180 == 0)
+              flog("render glyph=%.1fpx units=%.1f first=(%.0f,%.0f) alpha=%.2f frac=%.2f rows=%d",
+                   (0.40f * slot.scale * (cs.proj[5] * s.height * 0.5f) / 7.0f), units, px0, py0, alpha, frac, rows);
+          };
+
+          auto ease_out = [](float t) { float u = 1.0f - t; return 1.0f - u * u * u; };
+          static const int kLingerWin[3] = {2200, 3200, 4500};
+          static const int kTailFade[3] = {420, 650, 1000};
+          static const int kPrevMs[3] = {300, 450, 800};
+          const int lingerIdx = g_lyric_linger.load() % 3;
+          float a_in = 1.0f;
+          const int age = pos - cur.start_ms;
+          if (age < 420) a_in = ease_out(std::fmax(0.0f, (float)age / 420.0f));
+          const int tail = cur.end_ms - pos;
+          {
+            const int tf = kTailFade[lingerIdx];
+            if (tail < tf) a_in = std::fmax(0.0f, (float)tail / (float)tf);
+          }
+          const float rise_cur = -0.28f * (1.0f - std::fmin(1.0f, (float)age / 520.0f));
+          const float pop = 0.94f + 0.06f * std::fmin(1.0f, (float)age / 520.0f);
+          bool show_cur = cur.active;
+          float a_cur = a_in;
+          // 没在播放（未开始/已暂停）时不显示歌词，避免进世界就出现上一首的词
+          if (!g_audio_started.load() || g_paused.load()) show_cur = false;
+          if (g_lyric_random.load()) {
+            const int win = kLingerWin[lingerIdx];
+            if (age >= win) show_cur = false;
+            else if (age > win - 350) a_cur *= (float)(win - age) / 350.0f;
+          } else {
+            // 间奏/空白段：当前句显示到一定时长后淡出，避免一直"等"
+            // 上限要 >= 这句自己的演唱时长，否则慢歌/长句会没唱完就消失
+            static const int kMaxShow[3] = {4500, 6500, 9000};
+            int ms2 = kMaxShow[lingerIdx];
+            {
+              int own = (cur.est_ms > 0) ? cur.est_ms : (cur.end_ms - cur.start_ms);
+              if (own + 900 > ms2) ms2 = own + 900;
+              if (ms2 > 14000) ms2 = 14000;
+            }
+            if (age > ms2) show_cur = false;
+            else if (age > ms2 - 500) a_cur *= (float)(ms2 - age) / 500.0f;
+          }
+          if (g_lyrics_on.load() && show_cur) render_slot(cur, a_cur, rise_cur, pop, true, false);
+          if (g_lyrics_on.load() && g_show_trans.load() && show_cur) {
+            std::string tr_text;
+            {
+              std::lock_guard<std::mutex> lk(g_trans_mu);
+              for (auto &it : g_trans_lines) {
+                if (it.first == cur.start_ms) { tr_text = it.second; break; }
+                const int dd = it.first - cur.start_ms;
+                if (dd >= -500 && dd <= 500 && tr_text.empty()) tr_text = it.second;
+              }
+            }
+            if (!tr_text.empty()) {
+              LSlot tr = cur;
+              tr.text = tr_text;
+              {
+                static const float kTrOff[3] = {0.52f, 0.78f, 1.10f};
+                tr.y = cur.y - kTrOff[g_lyric_spacing.load() % 3];
+              }
+              tr.scale = cur.scale * 0.72f;
+              render_slot(tr, a_cur * 0.85f, rise_cur * 0.6f, 1.0f, false, true);
+            }
+          }
+          draw_flash(cmds, now_ms, s.width, s.height, g_in_world.load(), th_sung, th_glow);
+          if (g_lyrics_on.load() && prev.active) {
+            const float t = (float)(pos - cur.start_ms) / 450.0f;
+            if (t < 1.0f) render_slot(prev, (1.0f - t) * 0.85f, 0.10f * t, 1.0f, false, true);
+          }
+
+
+        }
+      }
+
+      // ---- 玻璃播放条（HUD 近似） ----
+      if (g_show_player.load()) {
+        const float pw2 = s.width > 1600 ? 980.0f : 760.0f;
+        const float ph2 = 74.0f;
+        const float px2 = (s.width - pw2) * 0.5f;
+        const float py2 = 24.0f;
+        pl::modmenu::DrawCommand bg{};
+        bg.type = 3; bg.x = px2; bg.y = py2; bg.w = pw2; bg.h = ph2;
+        bg.color = 0xCC0D1816u;
+        cmds.push_back(bg);
+        pl::modmenu::DrawCommand border{};
+        border.type = 1; border.x = px2; border.y = py2; border.w = pw2; border.h = ph2;
+        border.color = 0x887FE7FFu;
+        cmds.push_back(border);
+        std::string title = get_now_title();
+        if (title.empty() && g_song_idx.load() >= 0 && g_song_idx.load() < kSongCount) title = kSongs[g_song_idx.load()].name;
+        cmds.push_back(text("♪ " + title, px2 + 18.0f, py2 + 10.0f, 26.0f, 0xFFEFFFFAu));
+        const int dur = g_dur_ms.load() > 0 ? g_dur_ms.load() : 1;
+        const float prog = std::fmax(0.0f, std::fmin(1.0f, (float)g_pos_ms.load() / (float)dur));
+        pl::modmenu::DrawCommand track{};
+        track.type = 3; track.x = px2 + 18.0f; track.y = py2 + ph2 - 22.0f;
+        track.w = pw2 - 36.0f; track.h = 8.0f; track.color = 0x33FFFFFF;
+        cmds.push_back(track);
+        pl::modmenu::DrawCommand fill{};
+        fill.type = 3; fill.x = px2 + 18.0f; fill.y = py2 + ph2 - 22.0f;
+        fill.w = (pw2 - 36.0f) * prog; fill.h = 8.0f; fill.color = 0xFF7FE7FFu;
+        cmds.push_back(fill);
+      }
+      pl::modmenu::submitDrawCommands(g_module_id, std::span<const pl::modmenu::DrawCommand>(cmds));
+    }
+    ++n;
+    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+  }
+}
+
+bool try_register(const char *module_id, const char *mod_id) {
+  pl::modmenu::ModuleInfo mi{};
+  std::memset(mi.raw, 0, sizeof(mi.raw));
+  putString(mi.raw + 0, module_id);
+  putString(mi.raw + 24, "Dango Probe");
+  putString(mi.raw + 48, "camera probe");
+  putString(mi.raw + 72, mod_id);
+  mi.raw[96] = 1;
+  bool ok = pl::modmenu::registerModule(mi);
+  flog("registerModule(%s, %s) -> %d", module_id, mod_id, (int)ok);
+  return ok;
+}
+
+void try_register_all() {
+  // moduleId 与模组名保持一致，避免启动器把按钮/模块状态关联错
+  if (try_register("DangoMusic2", "DangoMusic2")) { g_module_id = "DangoMusic2"; return; }
+  if (try_register("DangoProbe", "DangoProbe")) { g_module_id = "DangoProbe"; return; }
+  if (try_register("dangoprobe", "DangoProbe")) { g_module_id = "dangoprobe"; return; }
+}
+
+struct ModContext;
+
+extern "C" {
+
+struct Regist {
+  void *instance;
+  bool (*load)(JNIEnv *, ModContext &);
+  bool (*enable)(JNIEnv *, ModContext &);
+  bool (*disable)(JNIEnv *, ModContext &);
+  bool (*unload)(JNIEnv *, ModContext &);
+};
+
+void try_register_all();
+void register_ball_button();
+static bool on_load(JNIEnv *, ModContext &) {
+  // 用 dladdr 从自身加载路径推断实例名：
+  //   /data/data/.../cache/native_mods/<实例>/mods/<模组>/libdangoprobe.so
+  {
+    Dl_info info{};
+    if (dladdr((void *)&on_load, &info) && info.dli_fname) {
+      const std::string p = info.dli_fname;
+      const std::string key = "native_mods/";
+      auto k = p.find(key);
+      if (k != std::string::npos) {
+        auto rest = p.substr(k + key.size());
+        auto slash = rest.find('/');
+        if (slash != std::string::npos) {
+          const std::string instance = rest.substr(0, slash);
+          if (!instance.empty() && instance.find("..") == std::string::npos) {
+            const std::string dir = "/sdcard/Android/media/org.levimc.launcher/minecraft/" + instance +
+                                    "/mods/DangoProbe/data";
+            std::error_code ec;
+            std::filesystem::create_directories(dir, ec);
+            FILE *f = fopen((dir + "/probe.log").c_str(), "a");
+            if (f) {
+              fclose(f);
+              g_data_dir = dir;
+              g_log_path = dir + "/probe.log";
+              g_explicit_data = true;
+              LOGI("DangoProbe data dir -> %s", dir.c_str());
+            }
+          }
+        }
+      }
+    }
+  }
+  if (!g_explicit_data) setup_paths();
+  flog("=== DangoProbe v%s load ===", kDangoVer);
+  // 尽早注册模块与悬浮球按钮：让启动器在 overlay 初始化扫描时就能看到
+  try_register_all();
+  if (!g_module_id.empty()) {
+    pl::modmenu::unregisterButton("dango.ball");   // 去掉启动器方形按钮，只保留原生悬浮球
+    g_early_registered.store(true);
+    flog("early register done: module=%s", g_module_id.c_str());
+    // 主动触发启用事件，让启动器补挂外部按钮
+    pl::modmenu::setModuleEnabled(g_module_id, true);
+    flog("setModuleEnabled(%s, true) called", g_module_id.c_str());
+  }
+  return true;
+}
+
+static bool on_enable(JNIEnv *env, ModContext &ctx) {
+  query_display_size(env);
+  g_ball_x.store(-1.0f);
+  g_ball_y.store(-1.0f);
+  dl_iterate_phdr(lib_phdr_cb, nullptr);
+  flog("enable: lib base=0x%llx", (unsigned long long)g_lib_base.load());
+  try_register_all();
+
+  install_preloader_touch_hook();
+  install_activity_hook();
+  install_doc_hook();
+  if (!g_early_registered.load()) try_register_all();
+  flog("enable: build_id=%s", g_build_id[0] ? g_build_id : "(none)");
+  g_addrs = pick_addrs(g_build_id);
+  flog("version addrs: ctor=0x%llx res=0x%llx push=0x%llx vt=0x%llx",
+       (unsigned long long)g_addrs.ctor, (unsigned long long)g_addrs.res,
+       (unsigned long long)g_addrs.push, (unsigned long long)g_addrs.vt_listener);
+  if (!g_addrs.ctor || !g_addrs.res || !g_addrs.push) {
+    flog("hook skipped: unknown build_id %s", g_build_id);
+  } else if (g_lib_base.load()) {
+    void *target = (void *)(g_lib_base.load() + g_addrs.ctor);
+    int rc = pl::memory::hook(target, (void *)&ctor_detour, (void **)&g_ctor_orig,
+                              pl::memory::Normal);
+    flog("hook ctor @0x%llx -> rc=%d orig=%p", (unsigned long long)(uintptr_t)target, rc,
+         (void *)g_ctor_orig);
+  }
+
+  g_vm = *(JavaVM **)&ctx;
+  load_lrc();
+  sync_load();
+  {
+    const char *cands[] = {"font.ttf", "font.otf"};
+    for (const char *name : cands) {
+      std::string p = g_data_dir + "/" + name;
+      if (FILE *f = fopen(p.c_str(), "rb")) {
+        fseek(f, 0, SEEK_END);
+        long n = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (n > 1000 && n < 30 * 1024 * 1024) {
+          std::vector<unsigned char> buf((size_t)n);
+          fread(buf.data(), 1, buf.size(), f);
+          const bool ok = pl::modmenu::registerFont(
+              "dango", std::span<const unsigned char>(buf.data(), buf.size()));
+          flog("font: %s %ld bytes -> %d", name, n, (int)ok);
+          if (ok) g_font_id = "dango";
+        }
+        fclose(f);
+        break;
+      }
+    }
+    if (g_font_id.empty()) flog("font: using default (put font.ttf in data dir to override)");
+  }
+
+  // 注意：不再 hook OreUI 的资源处理器/路由（会和 LHolo 等其它模组抢接口冲突）。
+  // 我们已改用原生 WindowManager 菜单，不需要 OreUI 注入。
+  flog("oreui: hooks disabled (native menu only)");
+  if (g_lib_base.load() && g_addrs.touch) {
+    const uintptr_t lb = g_lib_base.load();
+    const int rc5 = pl::memory::hook((void *)(lb + g_addrs.touch), (void *)&on_touch_jni,
+                                     (void **)&g_touch_orig, pl::memory::Normal);
+    flog("touch: hook onTouchEventNative rc=%d orig=%p", rc5, (void *)g_touch_orig);
+  }
+
+  if (!g_module_id.empty()) {
+    auto make_button = [&](const char *id, const char *label, void (*cb)(std::string_view, int, float)) {
+      pl::modmenu::ButtonInfo bi{};
+      std::memset(&bi, 0, sizeof(bi));
+      putString(bi.buttonId, id);
+      putString(bi.moduleId, g_module_id);
+      putString(bi.displayName, label);
+      putString(bi.modId, "DangoProbe");
+      putString(bi.label, label);
+      bi.behavior = 0;
+      bi.defaultVisible = 1;
+      bi.stylePreset = 0;
+      bi.normalBgColor = 0xCC2A2A2A;
+      bi.activeBgColor = 0xCC3A9E7F;
+      bi.textColor = 0xFFFFFFFF;
+      bi.activeTextColor = 0xFFFFFFFF;
+      bi.widthScale = 1.0f;
+      bi.heightScale = 1.0f;
+      bi.iconFormat = 0;
+      bi.hideLabelWhenIconPresent = 0;
+      bi.onEvent = cb;
+      const bool ok = pl::modmenu::registerButton(bi);
+      flog("registerButton(%s) -> %d", id, (int)ok);
+    };
+    (void)make_button;  // 旧按钮方案停用（改用原生悬浮球）
+  }
+
+  if (g_running.exchange(true)) return true;
+  g_draw_thread = std::thread(draw_loop);
+  std::thread(audio_thread).detach();
+  login_load_cookie();
+  {
+    FILE *bf = fopen((g_data_dir + "/ball_hidden.flag").c_str(), "rb");
+    if (bf) { fclose(bf); g_ball_visible.store(false); flog("ball: hidden (persisted)"); }
+  }
+  std::thread([] {
+    // 等 router（游戏启动 push '/main-menu/...' 即捕获）
+    for (int i = 0; i < 240 && g_running.load(); ++i) {
+      if (g_router_for_push) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    if (!g_router_for_push || !g_lib_base.load()) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    const uintptr_t router = (uintptr_t)g_router_for_push & 0x00FFFFFFFFFFFFFFULL;
+    auto mapped = [](uintptr_t p) {
+      MapRange r = find_range(p & 0x00FFFFFFFFFFFFFFULL);
+      return r.start != 0;
+    };
+    auto read_ptr = [&](uintptr_t p) { return *(uintptr_t *)(p & 0x00FFFFFFFFFFFFFFULL) & 0x00FFFFFFFFFFFFFFULL; };
+    const uintptr_t matcher = read_ptr(router + 0x70);
+    if (!mapped(matcher)) { flog("hijack: matcher unmapped"); return; }
+    const uintptr_t begin = read_ptr(matcher + 0x08);
+    const uintptr_t end = read_ptr(matcher + 0x10);
+    const long span = (long)(end - begin);
+    flog("hijack: matcher=0x%llx begin=0x%llx span=%ld", (unsigned long long)matcher,
+         (unsigned long long)begin, span);
+    if (!span || span > (1 << 20) || !mapped(begin)) return;
+    const int stride = 160;
+    const int count = (int)(span / stride);
+    // 扫描每条 entry 内 8 字节对齐处的 std::string 头，找目标路由
+    static const char *kCandidates[] = {
+        "/oreui-settings/gamma", "/oreui-settings/general", "/inbox-settings",
+        "/player-report", "/join-realms-server", "/msa-profile", "/screenshot-gallery"};
+    std::string target;
+    uintptr_t found_hdr = 0;
+    for (size_t ci = 0; ci < sizeof(kCandidates) / sizeof(kCandidates[0]) && !found_hdr; ++ci) {
+      target = kCandidates[ci];
+    for (int i = 0; i < count && !found_hdr; ++i) {
+      const uintptr_t entry = begin + (uintptr_t)i * stride;
+      for (int off = 0; off + 24 <= stride; off += 8) {
+        const uintptr_t hdr = entry + off;
+        if (!mapped(hdr)) continue;
+        const unsigned char *b = (const unsigned char *)hdr;
+        if (b[0] & 1) {  // 长串
+          const size_t n = *(const size_t *)(hdr + 8);
+          const uintptr_t data = read_ptr(hdr + 16);
+          if (n == target.size() && mapped(data)) {
+            if (std::memcmp((const void *)data, target.data(), n) == 0) { found_hdr = hdr; break; }
+          }
+        } else {
+          const size_t n = b[0] >> 1;
+          if (n == target.size() && std::memcmp(b + 1, target.data(), n) == 0) { found_hdr = hdr; break; }
+        }
+      }
+    }
+    }
+    if (!found_hdr) { flog("hijack: route string not found"); return; }
+    flog("hijack: found route string @0x%llx", (unsigned long long)found_hdr);
+    // 原地改名成短串 "/dango/menu"
+    static std::string ours = "/dango/menu";
+    unsigned char *p = (unsigned char *)found_hdr;
+    std::memset(p, 0, 24);
+    p[0] = (unsigned char)(ours.size() << 1);
+    std::memcpy(p + 1, ours.data(), ours.size());
+    g_route_ready.store(true);
+    flog("hijack: route renamed to '%s'", ours.c_str());
+  }).detach();
+  std::thread([] {
+    for (int i = 0; i < 120 && !g_router.load(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    if (g_router.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(500)); setup_matcher_hooks(); }
+  }).detach();
+  std::thread([] {
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    dump_apk_assets();
+  }).detach();
+  std::thread(snapshot_worker).detach();
+  return true;
+}
+
+static bool on_disable(JNIEnv *, ModContext &) {
+  flog("disable");
+  g_running = false;
+  if (g_draw_thread.joinable()) g_draw_thread.join();
+  return true;
+}
+
+static bool on_unload(JNIEnv *, ModContext &) {
+  g_running = false;
+  if (g_draw_thread.joinable()) g_draw_thread.join();
+  return true;
+}
+
+static Regist g_reg{nullptr, on_load, on_enable, on_disable, on_unload};
+__attribute__((visibility("default"))) Regist *PLGetModRegistration() { return &g_reg; }
+
+}  // extern "C"
+}  // namespace

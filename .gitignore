@@ -1,0 +1,18 @@
+# 构建产物
+*.o
+*.so
+*.levipack
+libdangoprobeso
+qrtest
+
+# 运行数据（不含在仓库里）
+data/music/
+data/ncm_cache/
+data/*.log
+data/inst_*.bin
+*.log
+
+# 系统/编辑器
+.DS_Store
+Thumbs.db
+*.swp

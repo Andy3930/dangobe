@@ -19,6 +19,7 @@
   - 列表分页、删除模式、重新扫描
 - **在线播放**：网易云搜索/播放（未登录模式），自动匹配歌词与翻译
 - **悬浮球菜单**：可拖动、点球开关菜单，触摸坐标自动校正
+- **本地歌名识别**：后台按歌名/歌手/时长匹配网易云，列表只显示歌名（结果缓存在 `title_cache.txt`）
 - 自动读取 `data/music`、`data/lyrics.lrc` 等本地资源
 
 ## 安装
@@ -28,7 +29,10 @@
 3. LeviLauncher → 模组管理 → **安装本地模组** → 选择 levipack → 启用
 4. 启动游戏，进世界后点一下屏幕，左上角出现悬浮球
 
-> 游戏版本适配：地址表支持 `1.26.66.1`；其他版本会安全降级（播放器/菜单可用，3D 歌词不显示）。
+> 游戏版本适配：
+> - 已知版本（`1.26.62.1` / `1.26.66.1`）使用内置地址表直接挂钩
+> - 未知/新版本（如 `1.26.70.3`，RTTI 已被剥离）自动启用**运行时内存扫描**定位相机，实现 3D 歌词
+> - 完全无法定位时安全降级：播放器与菜单仍可用
 
 ## 导入音乐
 
@@ -51,7 +55,7 @@ Android/media/org.levimc.launcher/minecraft/com.mojang.minecraftpe/mods/DangoPro
 bash build.sh /path/to/ndk
 ```
 
-产物为 `libdangoprobe.so`，与 `manifest.json`、`icon.png`、`data/` 一起打包成 `.levipack`。
+产物为 `libdangoprobe.so`（静态链接 libc++，避免游戏自带 libc++_shared 版本缺符号导致加载失败），与 `manifest.json`、`icon.png`、`data/` 一起打包成 `.levipack`。
 
 ## 已知限制
 

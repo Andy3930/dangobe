@@ -3,7 +3,7 @@
   "name": "DangoProbe",
   "author": "Andy3930",
   "description": "Dango Music: 3D lyrics + local player",
-  "version": "6.5.0",
+  "version": "6.6.0",
   "entry": "libdangoprobe.so",
   "icon": "icon.png",
   "minecraft_versions": [

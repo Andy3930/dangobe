@@ -30,7 +30,7 @@
 #include <csetjmp>
 #include <csignal>
 #include <unistd.h>
-static const char *kDangoVer = "6.5";   // 统一版本号（横幅/关于页共用）
+static const char *kDangoVer = "6.6";   // 统一版本号（横幅/关于页共用）
 #include <errno.h>
 
 #define TAG "DangoProbe"
@@ -747,6 +747,7 @@ extern std::atomic<int> g_lyric_style;
 extern std::atomic<int> g_lyric_scale;
 extern std::atomic<int> g_ball_scale;
 extern std::atomic<int> g_line_lead;
+extern std::atomic<bool> g_online_lyrics;
 extern std::atomic<bool> g_show_spectrum;
 extern std::atomic<bool> g_show_player;
 extern jfloat g_overlay_w;
@@ -2119,6 +2120,7 @@ jobject g_eq_obj = nullptr;
 int g_audio_session = 0;
 std::atomic<int> g_lyric_scale{100};   // 歌词字号百分比
 std::atomic<int> g_line_lead{260};     // 整句歌词提前出现量(ms)
+std::atomic<bool> g_online_lyrics{true};  // 联网歌词查询（可在菜单关闭）
 std::atomic<int> g_ball_scale{70};     // 悬浮球大小百分比（默认 70%）
 std::mutex g_trans_mu;
 std::vector<std::pair<int, std::string>> g_trans_lines;
@@ -2660,6 +2662,11 @@ void nm_open(JNIEnv *env) {
       snprintf(buf, sizeof(buf), "提前 %dms", g_line_lead.load());
       nm_button(env, root, g_overlay_activity, 111, contentX + sw + 14, y, sw, 68, buf, 26);
       nm_button(env, root, g_overlay_activity, 112, contentX + (sw + 14) * 2, y, sw, 68, "提前 +", 26);
+      y += 68 + 10;
+    }
+    {
+      nm_button(env, root, g_overlay_activity, 130, contentX, y, contentW, 68,
+                g_online_lyrics.load() ? "联网歌词：开" : "联网歌词：关（仅用本地 .lrc）", 26);
     }
   } else if (g_nm_page == 3) {
     if (g_local_tracks.empty()) { auto_import_music(); extract_zips_in_music_dir(); scan_local_music(); }
@@ -2981,6 +2988,7 @@ void nm_update(JNIEnv *env) {
         break;
       case 44: snprintf(buf, sizeof(buf), "球 %d%%", g_ball_scale.load()); nm_set_text(env, b.tvGlobal, buf, col); break;
       case 111: snprintf(buf, sizeof(buf), "提前 %dms", g_line_lead.load()); nm_set_text(env, b.tvGlobal, buf, col); break;
+      case 130: nm_set_text(env, b.tvGlobal, g_online_lyrics.load() ? "联网歌词：开" : "联网歌词：关（仅用本地 .lrc）", col); break;
       default:
         if (b.id >= 10 && b.id <= 16) nm_set_text(env, b.tvGlobal, nm_style_name(b.id - 10), (g_lyric_style.load() == b.id - 10) ? 0xFF7FE7FF : 0xFFEDEDED);
         else if (b.id >= 20 && b.id <= 26) nm_set_text(env, b.tvGlobal, nm_theme_name(b.id - 20), (g_lyric_theme.load() == b.id - 20) ? 0xFF7FE7FF : 0xFFEDEDED);
@@ -3117,6 +3125,10 @@ void nm_tap(JNIEnv *env, float x, float y) {
     case 30: g_show_trans.store(!g_show_trans.load()); break;
     case 32: break;
     case 58: g_wrap_enabled.store(!g_wrap_enabled.load()); break;
+    case 130:
+      g_online_lyrics.store(!g_online_lyrics.load());
+      flog("online lyrics -> %d", (int)g_online_lyrics.load());
+      break;
     case 110: g_line_lead.store(std::max(0, g_line_lead.load() - 100)); flog("lead: %d", g_line_lead.load()); break;
     case 111: g_line_lead.store(260); flog("lead: reset"); break;
     case 112: g_line_lead.store(std::min(1000, g_line_lead.load() + 100)); flog("lead: %d", g_line_lead.load()); break;
@@ -3902,7 +3914,7 @@ void audio_thread_once() {
     }
     src_url = "https://music.163.com/song/media/outer/url?id=" + std::to_string(g_song_id.load()) + ".mp3";
     std::string trans;
-    std::string lyr = fetch_netease_lyric(g_song_id.load(), &trans);
+    std::string lyr = g_online_lyrics.load() ? fetch_netease_lyric(g_song_id.load(), &trans) : std::string();
     if (!lyr.empty()) parse_lrc_text(lyr);
     if (!trans.empty()) parse_trans_text(trans);
     path = src_url;
@@ -4714,6 +4726,7 @@ static void identify_unknown_tracks_bg() {
     static std::atomic<bool> busy{false};
     if (busy.exchange(true)) return;
     struct BusyGuard { std::atomic<bool> &b; ~BusyGuard() { b.store(false); } } bg{busy};
+    if (!g_online_lyrics.load()) return;
     int done = 0;
     std::vector<std::pair<std::string, std::string>> list;   // base, path
     for (auto &t : g_local_tracks) {
@@ -4951,19 +4964,18 @@ static void play_local_track(int i) {
       }
       if (id <= 0) {
         flog("local: no confident netease match -> kugou fallback");
-        kugou_try_krc(title, artist);
-        kugou_try_krc(artist, title);
+        if (g_online_lyrics.load()) { kugou_try_krc(title, artist); kugou_try_krc(artist, title); }
         return;
       }
       std::string trans;
       std::string lyr = fetch_netease_lyric(id, &trans);
       request_cover(id);
-      if (g_yrc_ready.load() == 0) kugou_try_krc(title, artist);
+      if (g_online_lyrics.load() && g_yrc_ready.load() == 0) kugou_try_krc(title, artist);
       if (!lyr.empty()) {
         parse_lrc_text(lyr);
         flog("local: netease lyric loaded id=%lld", id);
         // 网易云没有逐字数据时，去酷狗拿 KRC 逐字（只补逐字，不覆盖歌词文本）
-        if (g_yrc_ready.load() == 0) kugou_try_krc(title, artist);
+        if (g_online_lyrics.load() && g_yrc_ready.load() == 0) kugou_try_krc(title, artist);
       }
       if (!trans.empty()) parse_trans_text(trans);
     }).detach();
@@ -5345,19 +5357,19 @@ void play_local_ncm(const std::string &path) {
     g_stream_mode.store(false);
     if (mid > 0) {
       std::string trans;
-      std::string lyr = fetch_netease_lyric(mid, &trans);
+      std::string lyr = g_online_lyrics.load() ? fetch_netease_lyric(mid, &trans) : std::string();
       if (!lyr.empty()) parse_lrc_text(lyr);
       if (!trans.empty()) parse_trans_text(trans);
       flog("ncm: lyric by id=%lld", mid);
       request_cover(mid);
-      if (g_yrc_ready.load() == 0) kugou_try_krc(title, artist);
+      if (g_online_lyrics.load() && g_yrc_ready.load() == 0) kugou_try_krc(title, artist);
     } else if (!title.empty()) {
       std::string q = url_encode(title + " " + artist);
       std::string js = jni_http_get("https://music.163.com/api/search/get/web?s=" + q + "&type=1&offset=0&limit=1");
       long long id = json_ll_field(js, "id");
       if (id > 0) {
         std::string trans;
-        std::string lyr = fetch_netease_lyric(id, &trans);
+        std::string lyr = g_online_lyrics.load() ? fetch_netease_lyric(id, &trans) : std::string();
         if (!lyr.empty()) parse_lrc_text(lyr);
         if (!trans.empty()) parse_trans_text(trans);
       }

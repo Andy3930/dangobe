@@ -80,7 +80,6 @@ bash build.sh /path/to/ndk
   本项目是**基岩版的独立 C++ 实现**，未使用其源代码。
 - [LeviLauncher](https://github.com/LeviMC/LeviLauncher) 的 preload-native 模组框架
 - [qrcodegen](https://github.com/nayuki/QR-Code-generator)（Project Nayuki，MIT）用于扫码登录
-- 网易云音乐 / 酷狗音乐 公开接口
 
 ## 协议
 

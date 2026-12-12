@@ -30,7 +30,7 @@
 #include <csetjmp>
 #include <csignal>
 #include <unistd.h>
-static const char *kDangoVer = "6.2";   // 统一版本号（横幅/关于页共用）
+static const char *kDangoVer = "6.3";   // 统一版本号（横幅/关于页共用）
 #include <errno.h>
 
 #define TAG "DangoProbe"
@@ -2371,112 +2371,14 @@ static const char *nm_theme_name(int i) {
 
 void nm_close(JNIEnv *env);
 
-static jobject nm_qr_bitmap(JNIEnv *env) {
-  build_qr();
-  std::string mat; int size = 0;
-  { std::lock_guard<std::mutex> lk(g_login_mu); mat = g_qr_matrix; size = g_qr_size; }
-  if (mat.empty() || size <= 0) return nullptr;
-  const int module = 10, quiet = 2;
-  const int dim = (size + quiet * 2) * module;
-  std::vector<jint> px((size_t)dim * dim, 0xFFFFFFFF);
-  for (int y = 0; y < size; ++y)
-    for (int x = 0; x < size; ++x)
-      if (mat[(size_t)y * size + x] == '1') {
-        for (int dy = 0; dy < module; ++dy)
-          for (int dx = 0; dx < module; ++dx) {
-            const int pxx = (x + quiet) * module + dx, pyy = (y + quiet) * module + dy;
-            px[(size_t)pyy * dim + pxx] = 0xFF000000;
-          }
-      }
-  jintArray arr = env->NewIntArray(dim * dim);
-  env->SetIntArrayRegion(arr, 0, dim * dim, px.data());
-  jclass bmpCls = env->FindClass("android/graphics/Bitmap");
-  jclass cfgCls = env->FindClass("android/graphics/Bitmap$Config");
-  jfieldID argb = cfgCls ? env->GetStaticFieldID(cfgCls, "ARGB_8888", "Landroid/graphics/Bitmap$Config;") : nullptr;
-  jobject cfg = argb ? env->GetStaticObjectField(cfgCls, argb) : nullptr;
-  jmethodID create = bmpCls ? env->GetStaticMethodID(bmpCls, "createBitmap",
-      "([IIILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;") : nullptr;
-  if (!create || !cfg) { env->ExceptionClear(); return nullptr; }
-  jobject bmp = env->CallStaticObjectMethod(bmpCls, create, arr, (jint)dim, (jint)dim, cfg);
-  if (env->ExceptionCheck()) { env->ExceptionClear(); return nullptr; }
-  return bmp;
-}
+static jobject nm_qr_bitmap(JNIEnv *) { return nullptr; }
 
-void nm_qr_hide(JNIEnv *env) {
-  if (!g_qr_root) return;
-  if (env && g_qr_wm) {
-    jclass wmCls = env->FindClass("android/view/WindowManager");
-    jmethodID rm = wmCls ? env->GetMethodID(wmCls, "removeView", "(Landroid/view/View;)V") : nullptr;
-    if (rm) env->CallVoidMethod(g_qr_wm, rm, g_qr_root);
-    if (env->ExceptionCheck()) env->ExceptionClear();
-  }
-  g_qr_root = nullptr; g_qr_wm = nullptr; g_qr_wmp = nullptr; g_qr_shown.clear();
-}
 
-void nm_qr_show(JNIEnv *env) {
-  if (!env || !g_overlay_activity) return;
-  if (g_login_state.load() != 1) { nm_qr_hide(env); return; }
-  if (g_qr_root) return;
-  jobject bmp = nm_qr_bitmap(env);
-  if (!bmp) { flog("qr: bitmap fail"); return; }
-  jclass ivCls = env->FindClass("android/widget/ImageView");
-  jmethodID ctor = ivCls ? env->GetMethodID(ivCls, "<init>", "(Landroid/content/Context;)V") : nullptr;
-  jobject iv = ctor ? env->NewObject(ivCls, ctor, g_overlay_activity) : nullptr;
-  if (!iv) { env->ExceptionClear(); return; }
-  jmethodID setBmp = env->GetMethodID(ivCls, "setImageBitmap", "(Landroid/graphics/Bitmap;)V");
-  if (setBmp) env->CallVoidMethod(iv, setBmp, bmp);
-  jclass vc = env->FindClass("android/view/View");
-  jmethodID setBg = vc ? env->GetMethodID(vc, "setBackgroundColor", "(I)V") : nullptr;
-  if (setBg) env->CallVoidMethod(iv, setBg, 0xFFFFFFFF);
-  jclass flCls = env->FindClass("android/widget/FrameLayout");
-  jmethodID flCtor = flCls ? env->GetMethodID(flCls, "<init>", "(Landroid/content/Context;)V") : nullptr;
-  jobject root = flCtor ? env->NewObject(flCls, flCtor, g_overlay_activity) : nullptr;
-  if (!root) { env->ExceptionClear(); return; }
-  jclass vg = env->FindClass("android/view/ViewGroup");
-  jmethodID add = vg ? env->GetMethodID(vg, "addView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V") : nullptr;
-  jclass lpCls = env->FindClass("android/widget/FrameLayout$LayoutParams");
-  jmethodID lpCtor = lpCls ? env->GetMethodID(lpCls, "<init>", "(II)V") : nullptr;
-  jobject lp = lpCtor ? env->NewObject(lpCls, lpCtor, (jint)600, (jint)600) : nullptr;
-  if (add && lp) env->CallVoidMethod(root, add, iv, lp);
-  // 窗口
-  const int screenW = g_phys_w.load() > 0 ? g_phys_w.load() : 2400;
-  const int screenH = g_phys_h.load() > 0 ? g_phys_h.load() : 1200;
-  jclass wmpCls = env->FindClass("android/view/WindowManager$LayoutParams");
-  jmethodID wmpCtor = wmpCls ? env->GetMethodID(wmpCls, "<init>", "(IIIII)V") : nullptr;
-  jobject wmp = wmpCtor ? env->NewObject(wmpCls, wmpCtor, 620, 620, 1000, 8 | 16 | 0x100, -3) : nullptr;
-  if (!wmp) { env->ExceptionClear(); return; }
-  jfieldID fg = env->GetFieldID(wmpCls, "gravity", "I");
-  jfieldID fx = env->GetFieldID(wmpCls, "x", "I");
-  jfieldID fy = env->GetFieldID(wmpCls, "y", "I");
-  jfieldID ftok = env->GetFieldID(wmpCls, "token", "Landroid/os/IBinder;");
-  if (fg) env->SetIntField(wmp, fg, 17);   // CENTER
-  if (fx) env->SetIntField(wmp, fx, 0);
-  if (fy) env->SetIntField(wmp, fy, 0);
-  if (ftok) {
-    jclass actCls = env->FindClass("android/app/Activity");
-    jmethodID gw = env->GetMethodID(actCls, "getWindow", "()Landroid/view/Window;");
-    jobject win = gw ? env->CallObjectMethod(g_overlay_activity, gw) : nullptr;
-    jclass winCls = env->FindClass("android/view/Window");
-    jmethodID gdv = winCls ? env->GetMethodID(winCls, "getDecorView", "()Landroid/view/View;") : nullptr;
-    jobject decor = (win && gdv) ? env->CallObjectMethod(win, gdv) : nullptr;
-    jclass vCls = env->FindClass("android/view/View");
-    jmethodID gwt = vCls ? env->GetMethodID(vCls, "getWindowToken", "()Landroid/os/IBinder;") : nullptr;
-    jobject tok = (decor && gwt) ? env->CallObjectMethod(decor, gwt) : nullptr;
-    if (tok) env->SetObjectField(wmp, ftok, tok);
-  }
-  jclass ctxCls = env->FindClass("android/content/Context");
-  jmethodID gss = ctxCls ? env->GetMethodID(ctxCls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;") : nullptr;
-  jobject wm = gss ? env->CallObjectMethod(g_overlay_activity, gss, env->NewStringUTF("window")) : nullptr;
-  jclass wmCls = env->FindClass("android/view/WindowManager");
-  jmethodID addWm = wmCls ? env->GetMethodID(wmCls, "addView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V") : nullptr;
-  if (!wm || !addWm) { env->ExceptionClear(); return; }
-  env->CallVoidMethod(wm, addWm, root, wmp);
-  if (env->ExceptionCheck()) { jni_log_exception(env, "qr addView"); return; }
-  g_qr_root = env->NewGlobalRef(root);
-  g_qr_wm = env->NewGlobalRef(wm);
-  g_qr_wmp = env->NewGlobalRef(wmp);
-  flog("qr: shown (%d)", (int)g_qr_size);
-}
+void nm_qr_hide(JNIEnv *) {}
+
+
+void nm_qr_show(JNIEnv *) {}
+
 
 void save_cookie();
 
@@ -4050,7 +3952,6 @@ std::string fetch_netease_lyric(long long id, std::string *trans_out) {
   return txt;
 }
 
-#include "qrcodegen.h"
 
 // ---- 网易云扫码登录 --------------------------------------------------------
 std::atomic<int> g_login_state{0};   // 0 未登录 1 等待扫码 2 已扫描待确认 3 已登录 4 过期/失败
@@ -4108,145 +4009,16 @@ void save_cookie() {
   if (f) { fwrite(g_cookie.data(), 1, g_cookie.size(), f); fclose(f); }
 }
 
-void build_qr() {
-  static std::string last;
-  std::string payload;
-  {
-    std::lock_guard<std::mutex> lk(g_login_mu);
-    payload = g_qr_payload;
-  }
-  if (payload.empty() || payload == last) return;
-  uint8_t temp[qrcodegen_BUFFER_LEN_MAX];
-  uint8_t qr[qrcodegen_BUFFER_LEN_MAX];
-  if (!qrcodegen_encodeText(payload.c_str(), temp, qr, qrcodegen_Ecc_LOW, 1, 10,
-                            qrcodegen_Mask_AUTO, true))
-    return;
-  const int size = qrcodegen_getSize(qr);
-  std::string mat;
-  mat.reserve((size_t)size * size);
-  for (int y = 0; y < size; ++y)
-    for (int x = 0; x < size; ++x) mat += qrcodegen_getModule(qr, x, y) ? '1' : '0';
-  std::lock_guard<std::mutex> lk(g_login_mu);
-  g_qr_matrix = std::move(mat);
-  g_qr_size = size;
-  last = payload;
-  flog("login: qr built %dx%d", size, size);
-}
+void build_qr() {}
 
-void login_poll_thread(std::string unikey) {
-  for (int i = 0; i < 180 && g_running.load(); ++i) {
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-    std::string hdrs;
-    std::string js = jni_http_get_h("https://music.163.com/api/login/qrcode/client/login?key=" +
-                                    unikey + "&type=1", &hdrs);
-    const int code = json_int_field(js, "code");
-    static int poll_no = 0;
-    if (code != 800 && code != 801) {
-      flog("login: poll code=%d body=%.200s", code, js.c_str());
-      if (!hdrs.empty()) flog("login: headers=%.400s", hdrs.c_str());
-    }
-    // 响应头里出现 MUSIC_U 即视为登录成功
-    if (hdrs.find("MUSIC_U=") != std::string::npos) {
-      std::string cookie;
-      size_t pos = 0;
-      while (pos < hdrs.size()) {
-        size_t nl = hdrs.find('\n', pos);
-        std::string line = (nl == std::string::npos) ? hdrs.substr(pos) : hdrs.substr(pos, nl - pos);
-        pos = (nl == std::string::npos) ? hdrs.size() : nl + 1;
-        size_t colon = line.find(':');
-        if (colon == std::string::npos) continue;
-        std::string val = line.substr(colon + 1);
-        while (!val.empty() && (val[0] == ' ' || val[0] == '\t')) val.erase(0, 1);
-        size_t semi = val.find(';');
-        if (semi != std::string::npos) val = val.substr(0, semi);
-        if (val.find("MUSIC_U=") != std::string::npos) { cookie = val; break; }
-      }
-      if (!cookie.empty()) {
-        { std::lock_guard<std::mutex> lk(g_login_mu); g_cookie = cookie; }
-        save_cookie();
-        g_login_state.store(3);
-        flog("login: success from headers, cookie %zu bytes", cookie.size());
-        g_login_busy.store(false);
-        return;
-      }
-    }
-    if (code == 801) { g_login_state.store(1); flog("login: waiting scan"); continue; }
-    if (code == 802) { g_login_state.store(2); flog("login: scanned, waiting confirm"); continue; }
-    if (code == 800) { g_login_state.store(4); flog("login: qr invalid/expired (800)"); g_login_busy.store(false); return; }
-    if (code == 803) {
-      std::string cookie = json_str_field(js, "cookie");
-      if (!cookie.empty()) {
-        { std::lock_guard<std::mutex> lk(g_login_mu); g_cookie = cookie; }
-        save_cookie();
-        g_login_state.store(3);
-        flog("login: success, cookie %zu bytes", cookie.size());
-      } else {
-        flog("login: 803 without json cookie, waiting headers");
-        continue;
-      }
-      g_login_busy.store(false);
-      return;
-    }
-    if (code == 802) { g_login_state.store(4); flog("login: expired"); g_login_busy.store(false); return; }
-  }
-  g_login_busy.store(false);
-}
 
-void login_start() {
-  if (g_login_busy.exchange(true)) return;
-  g_login_state.store(1);
-  std::string hdr0;
-  std::string js = jni_http_get_h("https://music.163.com/api/login/qrcode/unikey?type=1", &hdr0);
-  if (!hdr0.empty()) {
-    std::string jar;
-    size_t pos = 0;
-    while (pos < hdr0.size()) {
-      size_t nl = hdr0.find('\n', pos);
-      std::string line = (nl == std::string::npos) ? hdr0.substr(pos) : hdr0.substr(pos, nl - pos);
-      pos = (nl == std::string::npos) ? hdr0.size() : nl + 1;
-      size_t c = line.find(':');
-      if (c == std::string::npos) continue;
-      std::string val = line.substr(c + 1);
-      while (!val.empty() && (val[0] == ' ' || val[0] == '\t')) val.erase(0, 1);
-      size_t semi = val.find(';');
-      if (semi != std::string::npos) val = val.substr(0, semi);
-      if (val.find('=') == std::string::npos) continue;
-      if (!jar.empty()) jar += "; ";
-      jar += val;
-    }
-    if (!jar.empty()) { g_jar = jar; flog("login: jar=%s", jar.c_str()); }
-  }
-  std::string unikey = json_str_field(js, "unikey");
-  if (unikey.empty()) {
-    g_login_state.store(4);
-    g_login_busy.store(false);
-    flog("login: unikey failed (%zu bytes)", js.size());
-    return;
-  }
-  {
-    std::lock_guard<std::mutex> lk(g_login_mu);
-    g_qr_payload = "https://music.163.com/login?codekey=" + unikey;
-  }
-  flog("login: unikey=%s", unikey.c_str());
-  build_qr();
-  std::thread(login_poll_thread, unikey).detach();
-}
 
-void login_load_cookie() {
-  FILE *f = fopen((g_data_dir + "/cookies.txt").c_str(), "rb");
-  if (!f) return;
-  std::string c;
-  char buf[4096];
-  size_t n;
-  while ((n = fread(buf, 1, sizeof(buf), f)) > 0) c.append(buf, n);
-  fclose(f);
-  if (!c.empty()) {
-    std::lock_guard<std::mutex> lk(g_login_mu);
-    g_cookie = c;
-    g_login_state.store(3);
-    flog("login: cookie loaded %zu bytes", c.size());
-  }
-}
+
+void login_start() {}
+
+
+void login_load_cookie() {}
+
 
 void parse_lrc_text(const std::string &all);
 void parse_trans_text(const std::string &all);

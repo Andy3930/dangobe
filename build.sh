@@ -17,7 +17,7 @@ fi
 clang++ --target=aarch64-linux-android29 --sysroot="$SYS" -resource-dir="$RES" \
   --rtlib=compiler-rt -shared -fPIC -std=c++20 -O2 -fuse-ld=lld -fvisibility=hidden \
   -static-libstdc++ -Wno-unused-parameter \
-  -o libdangoprobe.so src/dango_probe.cpp src/qrcodegen.c \
+  -o libdangoprobe.so src/dango_probe.cpp \
   -L. -l:libpreloader.so -lz \
   -L"$SYS/usr/lib/aarch64-linux-android/29" -L"$SYS/usr/lib/aarch64-linux-android" \
   -llog

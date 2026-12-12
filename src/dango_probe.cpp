@@ -30,7 +30,7 @@
 #include <csetjmp>
 #include <csignal>
 #include <unistd.h>
-static const char *kDangoVer = "6.3";   // 统一版本号（横幅/关于页共用）
+static const char *kDangoVer = "6.4";   // 统一版本号（横幅/关于页共用）
 #include <errno.h>
 
 #define TAG "DangoProbe"
@@ -2887,20 +2887,6 @@ void nm_open(JNIEnv *env) {
       nm_button(env, root, g_overlay_activity, 111, contentX + sw + 14, y, sw, 68, buf, 26);
       nm_button(env, root, g_overlay_activity, 112, contentX + (sw + 14) * 2, y, sw, 68, "提前 +", 26);
     }
-  } else if (g_nm_page == 2) {
-    const char *statusLabel = "未登录";
-    switch (g_login_state.load()) {
-      case 1: statusLabel = "等待扫码"; break;
-      case 2: statusLabel = "已扫码，待确认"; break;
-      case 3: statusLabel = "已登录"; break;
-      case 4: statusLabel = "已过期/失败"; break;
-      default: break;
-    }
-    row2(50, "扫码登录", 51, statusLabel);
-    row2(52, "退出登录", 53, "刷新状态");
-    row2(56, "导入Cookie文件", 57, "刷新状态");
-    jobject tip = nm_text(env, g_overlay_activity, "登录后可同步歌单、我喜欢", 26, 0xFFB9B9B9);
-    nm_add_view(env, root, tip, contentX, y, contentW, 60);
   } else if (g_nm_page == 3) {
     if (g_local_tracks.empty()) { auto_import_music(); extract_zips_in_music_dir(); scan_local_music(); }
     {

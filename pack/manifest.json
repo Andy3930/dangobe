@@ -2,11 +2,14 @@
   "type": "preload-native",
   "name": "DangoProbe",
   "author": "Andy3930",
-  "description": "Dango Music: 3D lyrics + local player + NCM",
-  "version": "3.5.0",
+  "description": "Dango Music: 3D lyrics + local player",
+  "version": "6.5.0",
   "entry": "libdangoprobe.so",
   "icon": "icon.png",
-  "minecraft_versions": ["1.26.*", "26.*"],
+  "minecraft_versions": [
+    "1.26.*",
+    "26.*"
+  ],
   "overwrite_files": [],
   "overwrite_folders": []
 }

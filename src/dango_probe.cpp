@@ -30,7 +30,7 @@
 #include <csetjmp>
 #include <csignal>
 #include <unistd.h>
-static const char *kDangoVer = "6.4";   // 统一版本号（横幅/关于页共用）
+static const char *kDangoVer = "6.5";   // 统一版本号（横幅/关于页共用）
 #include <errno.h>
 
 #define TAG "DangoProbe"
@@ -726,7 +726,7 @@ static const DangoSong kSongs[] = {
 constexpr int kSongCount = (int)(sizeof(kSongs) / sizeof(kSongs[0]));
 std::atomic<int> g_song_idx{0};
 std::atomic<int> g_song_id{1403318151};
-std::atomic<bool> g_stream_mode{true};   // true=在线流，false=本地文件
+std::atomic<bool> g_stream_mode{false};  // 在线流已停用（仅本地播放）
 std::string g_local_audio_path;
 static std::mutex g_title_mu;
 static std::string g_now_title;
@@ -826,27 +826,8 @@ static void md5_block(Md5Ctx &c, const unsigned char *p) {
   }
   c.a += a; c.b += b; c.c += cc; c.d += d;
 }
-static std::string md5_hex(const std::string &in) {
-  Md5Ctx c{}; c.a = 0x67452301; c.b = 0xefcdab89; c.c = 0x98badcfe; c.d = 0x10325476;
-  const unsigned char *p = (const unsigned char *)in.data();
-  size_t n = in.size(), i = 0;
-  for (; i + 64 <= n; i += 64) md5_block(c, p + i);
-  unsigned char tail[128]{};
-  size_t rem = n - i;
-  memcpy(tail, p + i, rem);
-  tail[rem] = 0x80;
-  size_t tl = (rem < 56) ? 64 : 128;
-  uint64_t bits = (uint64_t)n * 8;
-  for (int k = 0; k < 8; ++k) tail[tl - 8 + k] = (unsigned char)(bits >> (8 * k));
-  for (size_t off = 0; off < tl; off += 64) md5_block(c, tail + off);
-  unsigned char out[16];
-  uint32_t h[4] = {c.a, c.b, c.c, c.d};
-  for (int k = 0; k < 4; ++k) for (int j = 0; j < 4; ++j) out[k*4+j] = (unsigned char)(h[k] >> (8*j));
-  static const char *hexd = "0123456789abcdef";
-  std::string s;
-  for (int k = 0; k < 16; ++k) { s += hexd[out[k] >> 4]; s += hexd[out[k] & 15]; }
-  return s;
-}
+static std::string md5_hex(const std::string &) { return {}; }
+
 
 // --- AES-128 加密（ECB） ---
 static const unsigned char AES_SBOX[256] = {
@@ -907,29 +888,12 @@ static void aes_encrypt_block(const unsigned char in[16], unsigned char out[16],
   for (int r = 1; r <= 10; ++r) { sub(); shift(); if (r != 10) mix(); addrk(r); }
   memcpy(out, s, 16);
 }
-static std::string aes128_ecb_hex(const std::string &plain, const std::string &key) {
-  unsigned char rk[176];
-  aes_expand((const unsigned char *)key.data(), rk);
-  std::string data = plain;
-  size_t pad = 16 - (data.size() % 16);
-  data.append(pad, (char)pad);
-  static const char *hexd = "0123456789ABCDEF";
-  std::string out;
-  for (size_t off = 0; off < data.size(); off += 16) {
-    unsigned char blk[16], enc[16];
-    memcpy(blk, data.data() + off, 16);
-    aes_encrypt_block(blk, enc, rk);
-    for (int i = 0; i < 16; ++i) { out += hexd[enc[i] >> 4]; out += hexd[enc[i] & 15]; }
-  }
-  return out;
-}
+static std::string aes128_ecb_hex(const std::string &, const std::string &) { return {}; }
+
 
 // eapi 签名：path 形如 /api/ucenter/login/qrCode
-static std::string eapi_params(const std::string &path, const std::string &json, const std::string &key) {
-  const std::string digest = md5_hex("nobody" + path + "use" + json + "md5forencrypt");
-  const std::string text = path + "-36cd479b6b5-" + json + "-36cd479b6b5-" + digest;
-  return "params=" + aes128_ecb_hex(text, key);
-}
+static std::string eapi_params(const std::string &, const std::string &, const std::string &) { return {}; }
+
 
 int serve_ours(const std::string &url_in, void *resp) {
   std::string url = url_in;
@@ -2382,118 +2346,18 @@ void nm_qr_show(JNIEnv *) {}
 
 void save_cookie();
 
-static std::string webview_cookie(JNIEnv *env, const char *url) {
-  jclass cmCls = env->FindClass("android/webkit/CookieManager");
-  jmethodID getInst = cmCls ? env->GetStaticMethodID(cmCls, "getInstance", "()Landroid/webkit/CookieManager;") : nullptr;
-  jobject cm = getInst ? env->CallStaticObjectMethod(cmCls, getInst) : nullptr;
-  jmethodID getCookie = cmCls ? env->GetMethodID(cmCls, "getCookie", "(Ljava/lang/String;)Ljava/lang/String;") : nullptr;
-  if (!cm || !getCookie) { env->ExceptionClear(); return {}; }
-  jstring s = (jstring)env->CallObjectMethod(cm, getCookie, env->NewStringUTF(url));
-  if (!s) { env->ExceptionClear(); return {}; }
-  const char *c = env->GetStringUTFChars(s, nullptr);
-  std::string out = c ? c : "";
-  if (c) env->ReleaseStringUTFChars(s, c);
-  return out;
-}
+static std::string webview_cookie(JNIEnv *, const char *) { return {}; }
+
 
 // 尝试从 WebView cookie 中提取 MUSIC_U 并保存
-bool login_from_webview_cookie(JNIEnv *env) {
-  std::string all = webview_cookie(env, "https://music.163.com");
-  flog("weblogin: cookie len=%zu", all.size());
-  auto p = all.find("MUSIC_U=");
-  if (p == std::string::npos) { flog("weblogin: no MUSIC_U yet"); return false; }
-  size_t e = all.find(';', p);
-  std::string mu = (e == std::string::npos) ? all.substr(p) : all.substr(p, e - p);
-  // 同时带上 __csrf 如果有
-  std::string jar = mu;
-  auto cp = all.find("__csrf=");
-  if (cp != std::string::npos) {
-    size_t ce = all.find(';', cp);
-    jar += "; " + ((ce == std::string::npos) ? all.substr(cp) : all.substr(cp, ce - cp));
-  }
-  { std::lock_guard<std::mutex> lk(g_login_mu); g_cookie = jar; }
-  save_cookie();
-  g_login_state.store(3);
-  flog("weblogin: success, cookie %zu bytes", jar.size());
-  return true;
-}
+bool login_from_webview_cookie(JNIEnv *) { return false; }
 
-void nm_web_login_open(JNIEnv *env) {
-  if (!env || !g_overlay_activity) return;
-  if (g_wl_root) return;
-  if (g_phys_w.load() <= 0) query_display_size(env);
-  const int pw = g_phys_w.load() > 0 ? g_phys_w.load() : 2400;
-  const int ph = g_phys_h.load() > 0 ? g_phys_h.load() : 1200;
-  jclass wvCls = env->FindClass("android/webkit/WebView");
-  jmethodID ctor = wvCls ? env->GetMethodID(wvCls, "<init>", "(Landroid/content/Context;)V") : nullptr;
-  jobject wv = ctor ? env->NewObject(wvCls, ctor, g_overlay_activity) : nullptr;
-  if (!wv) { env->ExceptionClear(); flog("weblogin: no WebView"); return; }
-  jclass wvCls2 = env->FindClass("android/webkit/WebView");
-  jmethodID getSet = env->GetMethodID(wvCls2, "getSettings", "()Landroid/webkit/WebSettings;");
-  jobject settings = getSet ? env->CallObjectMethod(wv, getSet) : nullptr;
-  jclass wsCls = env->FindClass("android/webkit/WebSettings");
-  jmethodID setJs = wsCls ? env->GetMethodID(wsCls, "setJavaScriptEnabled", "(Z)V") : nullptr;
-  jmethodID setDom = wsCls ? env->GetMethodID(wsCls, "setDomStorageEnabled", "(Z)V") : nullptr;
-  jmethodID setUa = wsCls ? env->GetMethodID(wsCls, "setUserAgentString", "(Ljava/lang/String;)V") : nullptr;
-  if (settings && setJs) env->CallVoidMethod(settings, setJs, JNI_TRUE);
-  if (settings && setDom) env->CallVoidMethod(settings, setDom, JNI_TRUE);
-  if (settings && setUa) env->CallVoidMethod(settings, setUa, env->NewStringUTF(
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"));
-  if (env->ExceptionCheck()) env->ExceptionClear();
-  jmethodID load = env->GetMethodID(wvCls2, "loadUrl", "(Ljava/lang/String;)V");
-  if (load) env->CallVoidMethod(wv, load, env->NewStringUTF("https://music.163.com/#/login"));
-  {
-    jclass vCls2 = env->FindClass("android/view/View");
-    jmethodID req = vCls2 ? env->GetMethodID(vCls2, "requestFocus", "()Z") : nullptr;
-    if (req) env->CallBooleanMethod(wv, req);
-    if (env->ExceptionCheck()) env->ExceptionClear();
-  }
-  if (env->ExceptionCheck()) env->ExceptionClear();
-  const int ww = pw * 3 / 5, wh = ph * 3 / 4;
-  jclass wmpCls = env->FindClass("android/view/WindowManager$LayoutParams");
-  jmethodID wmpCtor = wmpCls ? env->GetMethodID(wmpCls, "<init>", "(IIIII)V") : nullptr;
-  jobject wmp = wmpCtor ? env->NewObject(wmpCls, wmpCtor, ww, wh, 1000, 0x100 | 0x2000000, -3) : nullptr;
-  if (!wmp) { env->ExceptionClear(); return; }
-  jfieldID fg = env->GetFieldID(wmpCls, "gravity", "I");
-  jfieldID ftok = env->GetFieldID(wmpCls, "token", "Landroid/os/IBinder;");
-  if (fg) env->SetIntField(wmp, fg, 17);
-  if (ftok) {
-    jclass actCls = env->FindClass("android/app/Activity");
-    jmethodID gw = env->GetMethodID(actCls, "getWindow", "()Landroid/view/Window;");
-    jobject win = gw ? env->CallObjectMethod(g_overlay_activity, gw) : nullptr;
-    jclass winCls = env->FindClass("android/view/Window");
-    jmethodID gdv = winCls ? env->GetMethodID(winCls, "getDecorView", "()Landroid/view/View;") : nullptr;
-    jobject decor = (win && gdv) ? env->CallObjectMethod(win, gdv) : nullptr;
-    jclass vCls = env->FindClass("android/view/View");
-    jmethodID gwt = vCls ? env->GetMethodID(vCls, "getWindowToken", "()Landroid/os/IBinder;") : nullptr;
-    jobject tok = (decor && gwt) ? env->CallObjectMethod(decor, gwt) : nullptr;
-    if (tok) env->SetObjectField(wmp, ftok, tok);
-  }
-  jclass ctxCls = env->FindClass("android/content/Context");
-  jmethodID gss = ctxCls ? env->GetMethodID(ctxCls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;") : nullptr;
-  jobject wm = gss ? env->CallObjectMethod(g_overlay_activity, gss, env->NewStringUTF("window")) : nullptr;
-  jclass wmCls = env->FindClass("android/view/WindowManager");
-  jclass vgCls = env->FindClass("android/view/ViewGroup");
-  jmethodID addWm = wmCls ? env->GetMethodID(wmCls, "addView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V") : nullptr;
-  if (!wm || !addWm) { env->ExceptionClear(); return; }
-  env->CallVoidMethod(wm, addWm, wv, wmp);
-  if (env->ExceptionCheck()) { jni_log_exception(env, "weblogin addView"); return; }
-  g_wl_root = env->NewGlobalRef(wv);
-  g_wl_wm = env->NewGlobalRef(wm);
-  g_wl_wmp = env->NewGlobalRef(wmp);
-  flog("weblogin: opened %dx%d", ww, wh);
-}
 
-void nm_web_login_close(JNIEnv *env) {
-  if (env && g_wl_root && g_wl_wm) {
-    jclass wmCls = env->FindClass("android/view/WindowManager");
-    jmethodID rm = wmCls ? env->GetMethodID(wmCls, "removeView", "(Landroid/view/View;)V") : nullptr;
-    if (rm) env->CallVoidMethod(g_wl_wm, rm, g_wl_root);
-    if (env->ExceptionCheck()) env->ExceptionClear();
-  }
-  g_wl_root = nullptr; g_wl_wm = nullptr; g_wl_wmp = nullptr;
-  flog("weblogin: closed");
-}
+void nm_web_login_open(JNIEnv *) {}
+
+
+void nm_web_login_close(JNIEnv *) {}
+
 
 
 
@@ -2628,110 +2492,20 @@ std::string http_post_form(const std::string &url, const std::string &body,
 }
 
 // eapi 请求头（设备信息 JSON）
-static std::string eapi_header_json() {
-  static const char *b62 = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-  auto rnd = [&](int n) { std::string s; for (int i = 0; i < n; ++i) s += b62[rand() % 62]; return s; };
-  std::string nuid = rnd(32);
-  std::string dev = rnd(16);
-  std::string wnm = rnd(6) + "." + std::to_string((long long)time(nullptr) * 1000) + ".01.0";
-  std::string cookie;
-  { std::lock_guard<std::mutex> lk(g_login_mu); cookie = g_cookie; }
-  std::string mu, csrf;
-  auto fp = cookie.find("MUSIC_U=");
-  if (fp != std::string::npos) { size_t e2 = cookie.find(';', fp); mu = cookie.substr(fp + 8, (e2 == std::string::npos ? cookie.size() : e2) - (fp + 8)); }
-  auto cp = cookie.find("__csrf=");
-  if (cp != std::string::npos) { size_t e2 = cookie.find(';', cp); csrf = cookie.substr(cp + 7, (e2 == std::string::npos ? cookie.size() : e2) - (cp + 7)); }
-  std::string j = "{";
-  j += "\"os\":\"ios\",\"appver\":\"9.0.90\",\"osver\":\"16.2\",\"deviceId\":\"" + dev + "\"";
-  j += ",\"requestId\":\"" + std::to_string((long long)time(nullptr) * 1000 + rand() % 1000) + "_" + rnd(8) + "\"";
-  j += ",\"channel\":\"netease\",\"_ntes_nuid\":\"" + nuid + "\"";
-  j += ",\"WNMCID\":\"" + wnm + "\",\"WEVNSM\":\"1.0.0\"";
-  j += ",\"MUSIC_U\":\"" + mu + "\",\"__csrf\":\"" + csrf + "\"";
-  j += ",\"__remember_me\":\"true\",\"ntes_kaola_ad\":\"1\"}";
-  return j;
-}
+static std::string eapi_header_json() { return {}; }
+
 
 static const char *kEapiKey = "e82ckenh8dichen8";
 static const char *kMusicUA = "NeteaseMusic 9.0.90/5038 (iPhone; iOS 16.2; zh_CN)";
 
-static std::string eapi_call(const char *apiPath, const std::string &jsonBody, std::string *setcookies) {
-  const std::string form = eapi_params(apiPath, jsonBody, kEapiKey);
-  std::string slice;
-  {
-    std::string p = apiPath;
-    if (p.rfind("/api/", 0) == 0) slice = p.substr(5);
-    else slice = p;
-  }
-  std::string url = std::string("https://interface.music.163.com/eapi/") + slice;
-  std::string cookie;
-  { std::lock_guard<std::mutex> lk(g_login_mu); cookie = g_cookie; }
-  return http_post_form(url, form, kMusicUA, cookie, "https://music.163.com/", setcookies);
-}
+static std::string eapi_call(const char *, const std::string &, std::string *) { return {}; }
 
-static void weblogin_from_setcookies(const std::string &setc, const std::string &body) {
-  std::string jar;
-  auto add_cookie = [&](const std::string &name) {
-    auto p = setc.find(name + "=");
-    if (p == std::string::npos) return;
-    size_t e = setc.find(';', p);
-    if (!jar.empty()) jar += "; ";
-    jar += setc.substr(p, (e == std::string::npos ? setc.size() : e) - p);
-  };
-  add_cookie("MUSIC_U");
-  add_cookie("__csrf");
-  { std::lock_guard<std::mutex> lk(g_login_mu); g_cookie = jar; }
-  save_cookie();
-  g_login_state.store(3);
-  flog("bod: login success cookie=%zu bytes body=%.200s", jar.size(), body.c_str());
-}
 
-void login_bodian_start() {
-  if (g_login_busy.exchange(true)) return;
-  g_login_state.store(1);
-  std::thread([] {
-    const std::string hdr = eapi_header_json();
-    std::string sc;
-    std::string resp = eapi_call("/api/login/qrcode/unikey",
-                                 std::string("{\"type\":1,\"header\":") + hdr + "}", &sc);
-    flog("eapilogin: unikey resp=%.260s", resp.c_str());
-    std::string key = json_str_field(resp, "unikey");
-    if (key.empty()) { g_login_state.store(4); g_login_busy.store(false); return; }
-    {
-      std::lock_guard<std::mutex> lk(g_login_mu);
-      g_qr_payload = "https://music.163.com/login?codekey=" + key;
-    }
-    build_qr();
-    flog("eapilogin: key=%s", key.c_str());
-    for (int i = 0; i < 120; ++i) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-      std::string sc2;
-      std::string body = std::string("{\"key\":\"") + key + "\",\"type\":1,\"header\":" + hdr + "}";
-      std::string r2 = eapi_call("/api/login/qrcode/client/login", body, &sc2);
-      const int code = json_int_field(r2, "code");
-      if (i % 4 == 0) flog("eapilogin: poll code=%d body=%.120s", code, r2.c_str());
-      if (code == 801) { g_login_state.store(1); continue; }
-      if (code == 802) { g_login_state.store(2); continue; }
-      if (code == 800) { g_login_state.store(4); flog("eapilogin: expired"); g_login_busy.store(false); return; }
-      if (code == 803) {
-        std::string cookie = json_str_field(r2, "cookie");
-        if (cookie.empty() && sc2.find("MUSIC_U=") != std::string::npos) {
-          size_t p = sc2.find("MUSIC_U=");
-          size_t e = sc2.find(';', p);
-          cookie = sc2.substr(p, (e == std::string::npos ? sc2.size() : e) - p);
-        }
-        if (cookie.empty()) { flog("eapilogin: 803 but no cookie"); g_login_state.store(4); g_login_busy.store(false); return; }
-        { std::lock_guard<std::mutex> lk(g_login_mu); g_cookie = cookie; }
-        save_cookie();
-        g_login_state.store(3);
-        flog("eapilogin: SUCCESS cookie=%zu bytes", cookie.size());
-        g_login_busy.store(false);
-        return;
-      }
-      if (code == 8821) { flog("eapilogin: risk 8821"); g_login_state.store(4); g_login_busy.store(false); return; }
-    }
-    g_login_busy.store(false);
-  }).detach();
-}
+static void weblogin_from_setcookies(const std::string &, const std::string &) {}
+
+
+void login_bodian_start() {}
+
 
 void nm_open(JNIEnv *env) {
   if (g_nm_page == 2) g_nm_page = 0;   // 网易云入口已关闭
@@ -3319,27 +3093,6 @@ void nm_tap(JNIEnv *env, float x, float y) {
       nm_open(env);
       return;
     }
-    case 53:
-      if (login_from_webview_cookie(env)) { nm_web_login_close(env); }
-      nm_update(env);
-      break;
-    case 56: {
-      std::string paths[] = {"/sdcard/Download/DSH-Go/dango-cookie.txt", g_data_dir + "/cookie_import.txt"};
-      std::string text;
-      for (auto &p : paths) { std::FILE *f = fopen(p.c_str(), "rb"); if (!f) continue; char b[8192]; size_t n = fread(b,1,sizeof(b)-1,f); fclose(f); if (n>0){ b[n]=0; text=b; break; } }
-      auto pos = text.find("MUSIC_U=");
-      if (pos == std::string::npos) { flog("cookieimport: no MUSIC_U in files"); break; }
-      std::string cookie = text.substr(pos);
-      // 去掉换行/首尾空白
-      while (!cookie.empty() && (cookie.back()==10 || cookie.back()==13 || cookie.back()==32 || cookie.back()==9)) cookie.pop_back();
-      { std::lock_guard<std::mutex> lk(g_login_mu); g_cookie = cookie; }
-      save_cookie();
-      g_login_state.store(3);
-      flog("cookieimport: success, %zu bytes", cookie.size());
-      break;
-    }
-    case 54: nm_web_login_open(env); break;
-    case 55: nm_web_login_close(env); break;
     case 1: on_play_pause({}, 0, 0.0f); break;
     case 2: case 3: {
       const int dir = (hit == 2) ? -1 : 1;
@@ -3583,7 +3336,7 @@ void on_play_pause(std::string_view, int, float) {
     // 若当前指向的本地文件已不存在（被删除/换目录），不要播旧文件
     if (!g_local_audio_path.empty() && access(g_local_audio_path.c_str(), R_OK) != 0) {
       g_local_audio_path.clear();
-      g_stream_mode.store(true);
+      g_stream_mode.store(false);
       flog("play: local path gone -> stream mode");
     }
     if (g_local_audio_path.empty() && !g_local_tracks.empty()) {
@@ -3989,11 +3742,8 @@ long long json_ll_field(const std::string &js, const std::string &key) {
   return neg ? -v : v;
 }
 
-void save_cookie() {
-  std::lock_guard<std::mutex> lk(g_login_mu);
-  FILE *f = fopen((g_data_dir + "/cookies.txt").c_str(), "wb");
-  if (f) { fwrite(g_cookie.data(), 1, g_cookie.size(), f); fclose(f); }
-}
+void save_cookie() {}
+
 
 void build_qr() {}
 
@@ -4135,7 +3885,7 @@ void audio_thread_once() {
   if (!mp) { flog("audio: NewObject failed"); env->ExceptionClear(); g_vm->DetachCurrentThread(); return; }
   std::string path = g_data_dir + "/song.flac";
   std::string src_url;
-  bool use_stream = g_stream_mode.load();
+  bool use_stream = false;   // 在线播放已停用
   if (!use_stream && !g_local_audio_path.empty()) path = g_local_audio_path;
   if (!use_stream && (path.empty() || access(path.c_str(), R_OK) != 0)) {
     flog("audio: local file missing (%s) -> exit", path.c_str());

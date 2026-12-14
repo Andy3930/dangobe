@@ -30,7 +30,7 @@
 #include <csetjmp>
 #include <csignal>
 #include <unistd.h>
-static const char *kDangoVer = "6.9";   // 统一版本号（横幅/关于页共用）
+static const char *kDangoVer = "7.15";   // 统一版本号（横幅/关于页共用）
 #include <errno.h>
 
 #define TAG "DangoProbe"
@@ -263,74 +263,11 @@ void *ctor_detour(void *self, void *a1, void *a2, void *a3, void *a4, void *a5, 
 }
 
 // ---- 安全读实例内存（限制在其所在 mapping 内）+ 矩阵扫描 -------------------
-size_t safe_read(uintptr_t inst_raw, unsigned char *out, size_t want) {
-  uintptr_t inst = inst_raw & 0x00FFFFFFFFFFFFFFULL;
-  size_t allowed = 0;
-  if (FILE *m = fopen("/proc/self/maps", "r")) {
-    char line[512];
-    while (fgets(line, sizeof(line), m)) {
-      unsigned long s = 0, e = 0;
-      if (sscanf(line, "%lx-%lx", &s, &e) != 2) continue;
-      if (s <= inst && inst < e) { allowed = (size_t)(e - inst); break; }
-    }
-    fclose(m);
-  }
-  if (allowed == 0) return 0;
-  size_t n = want < allowed ? want : allowed;
-  std::memcpy(out, (void *)inst, n);
-  return n;
-}
 
-void scan_matrices(const unsigned char *buf, size_t n, int snap) {
-  const float *f = (const float *)buf;
-  size_t cnt = n / 4;
-  int found_p = 0, found_v = 0;
-  for (size_t i = 0; i + 16 <= cnt; ++i) {
-    const float *m = f + i;
-    // 列主序 GL 风格投影矩阵: [f,0,0,0, 0,g,0,0, 0,0,a,-1, 0,0,b,0]
-    if (std::fabs(m[11] + 1.0f) < 0.01f && std::fabs(m[15]) < 0.01f &&
-        std::fabs(m[12]) < 0.001f && std::fabs(m[13]) < 0.001f &&
-        std::fabs(m[0]) > 0.1f && std::fabs(m[5]) > 0.1f && found_p < 3) {
-      ++found_p;
-      flog("snap%d PROJ? off=+0x%zx m=%.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f",
-           snap, i * 4, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11],
-           m[12], m[13], m[14], m[15]);
-    }
-    // 世界矩阵/视图矩阵: 最后一行 0,0,0,1 且 3x3 近似正交
-    if (std::fabs(m[3]) < 0.001f && std::fabs(m[7]) < 0.001f && std::fabs(m[11]) < 0.001f &&
-        std::fabs(m[15] - 1.0f) < 0.01f && found_v < 4) {
-      float r0 = m[0] * m[0] + m[1] * m[1] + m[2] * m[2];
-      float r1 = m[4] * m[4] + m[5] * m[5] + m[6] * m[6];
-      if (std::fabs(r0 - 1.0f) < 0.05f && std::fabs(r1 - 1.0f) < 0.05f) {
-        ++found_v;
-        flog("snap%d MATR? off=+0x%zx m=%.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f",
-             snap, i * 4, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11],
-             m[12], m[13], m[14], m[15]);
-      }
-    }
-  }
-}
 
-void snapshot_worker() {
-  // 等实例出现，最多等 90 秒
-  for (int i = 0; i < 900 && g_inst.load() == 0 && g_running.load(); ++i)
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  if (g_inst.load() == 0) { flog("snap: no instance, abort"); return; }
-  for (int k = 0; k < 6 && g_running.load(); ++k) {
-    uintptr_t inst = g_inst.load();
-    std::string path = g_data_dir + "/inst_" + std::to_string(k) + ".bin";
-    std::vector<unsigned char> buf(0x4000, 0);
-    size_t got = safe_read(inst, buf.data(), buf.size());
-    if (FILE *f = fopen(path.c_str(), "wb")) {
-      fwrite(buf.data(), 1, got, f);
-      fclose(f);
-    }
-    flog("snap: #%d inst=0x%llx got=0x%zx -> %s", k, (unsigned long long)inst, got, path.c_str());
-    scan_matrices(buf.data(), got, k);
-    g_snaps.fetch_add(1);
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-  }
-}
+
+
+
 
 
 // ---- 相机矩阵 -> 世界点投影 ------------------------------------------------
@@ -750,6 +687,9 @@ extern std::atomic<int> g_line_lead;
 extern std::atomic<bool> g_online_lyrics;
 extern std::atomic<bool> g_show_spectrum;
 extern std::atomic<bool> g_show_player;
+extern std::atomic<bool> g_show_cockpit;
+extern std::atomic<int> g_cockpit_scale;
+extern std::atomic<bool> g_cockpit_left;
 extern jfloat g_overlay_w;
 extern std::atomic<int> g_lyric_theme;
 extern std::atomic<bool> g_show_trans;
@@ -1120,6 +1060,15 @@ void query_display_size(JNIEnv *env) {
   if (env->ExceptionCheck()) env->ExceptionClear();
 }
 
+// 把球限制在屏幕内（整颗球可见，同时允许贴到屏幕边缘）
+static void clamp_ball_to_screen(float &x, float &y) {
+  const float pw = (float)g_phys_w.load();
+  const float ph = (float)g_phys_h.load();
+  const float r = g_overlay_w * 0.5f;
+  if (pw > 0) x = std::fmax(r, std::fmin(pw - r, x));
+  if (ph > 0) y = std::fmax(r, std::fmin(ph - r, y));
+}
+
 void overlay_create(JNIEnv *env);
 static void jni_log_exception(JNIEnv *env, const char *where);
 static JNIEnv *ui_env();
@@ -1250,15 +1199,20 @@ bool pl_touch_detour(void *env, void *self, int action, int pointerId, float x, 
         consumed = true;
       }
     } else if (masked == 2 && g_ball_dragging.load()) {
-      g_ball_x.store(x);
-      g_ball_y.store(y);
-      overlay_move(x, y);
+      float nx = x, ny = y;
+      clamp_ball_to_screen(nx, ny);
+      g_ball_x.store(nx);
+      g_ball_y.store(ny);
+      overlay_move(nx, ny);
       consumed = true;
     } else if (masked == 1 && g_ball_dragging.load()) {
       g_ball_dragging.store(false);
       const int dx = (int)x - g_ptouch_down_x.load();
       const int dy = (int)y - g_ptouch_down_y.load();
-      if (dx * dx + dy * dy < 44 * 44) toggle_menu();   // 点击容差放宽
+      if (dx * dx + dy * dy < 44 * 44) {
+        flog("ball: tap -> toggle menu");
+        toggle_menu();   // 点击容差放宽
+      }
       consumed = true;
     }
   }
@@ -1557,8 +1511,12 @@ long on_touch_jni(void *env, void *thiz, long a2, void *motion, int a4, int a5, 
         }
       } else if (masked == 2 /*MOVE*/) {
         if (g_ball_drag.load()) {
-          g_ball_x.store(x - g_ball_grab_dx);
-          g_ball_y.store(y - g_ball_grab_dy);
+          {
+            float nx = x - g_ball_grab_dx, ny = y - g_ball_grab_dy;
+            clamp_ball_to_screen(nx, ny);
+            g_ball_x.store(nx);
+            g_ball_y.store(ny);
+          }
           consumed = true;
         }
       } else if (masked == 1 /*UP*/) {
@@ -1960,7 +1918,7 @@ void overlay_create(JNIEnv *env) {
     jclass wmpClsS = e->FindClass("android/view/WindowManager$LayoutParams");
     jmethodID wmpCtorS = wmpClsS ? e->GetMethodID(wmpClsS, "<init>", "(IIIII)V") : nullptr;
     jobject wmpS = wmpCtorS ? e->NewObject(wmpClsS, wmpCtorS, (jint)g_overlay_w, (jint)g_overlay_w,
-                                             2038, 8 | 16, -3) : nullptr;
+                                             2038, 8 | 16 | 0x200, -3) : nullptr;
     jclass ctxClsS = e->FindClass("android/content/Context");
     jmethodID gssS = ctxClsS ? e->GetMethodID(ctxClsS, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;") : nullptr;
     jobject wmS = gssS ? e->CallObjectMethod(activity, gssS, e->NewStringUTF("window")) : nullptr;
@@ -1995,7 +1953,7 @@ void overlay_create(JNIEnv *env) {
   jclass wmpCls = e->FindClass("android/view/WindowManager$LayoutParams");
   jmethodID wmpCtor = wmpCls ? e->GetMethodID(wmpCls, "<init>", "(IIIII)V") : nullptr;
   jobject wmp = wmpCtor ? e->NewObject(wmpCls, wmpCtor, (jint)g_overlay_w, (jint)g_overlay_w,
-                                        1000, 8 | 16 | 0x100, -3) : nullptr;
+                                        1000, 8 | 16 | 0x100 | 0x200, -3) : nullptr;
   if (!wmp) return fail("wmp");
   jclass vCls = e->FindClass("android/view/View");
   jfieldID fg = e->GetFieldID(wmpCls, "gravity", "I");
@@ -2082,10 +2040,13 @@ std::atomic<bool> g_paused{false};
 std::string g_font_id;      // 空字符串 = 默认字体
 std::atomic<bool> g_lyrics_on{true};
 std::atomic<int> g_lyric_style{0};   // 0经典 1波浪 2呼吸 3弹跳 4扫光
-std::atomic<int> g_lyric_theme{0};   // 0青 1粉紫 2橙金 3青绿 4纯白
+std::atomic<int> g_lyric_theme{0};   // 0青 1粉紫 2橙金 3青绿 4纯白 5彩虹
 std::atomic<bool> g_show_trans{true};
 std::atomic<bool> g_show_spectrum{false};   // 频谱功能已移除
-std::atomic<bool> g_show_player{false};
+std::atomic<bool> g_show_player{false};  // 歌卡已删除
+std::atomic<bool> g_show_cockpit{true};    // 驾驶舱歌词（屏幕侧边 2D）默认开
+std::atomic<int> g_cockpit_scale{100};     // 驾驶舱歌词字号百分比
+std::atomic<bool> g_cockpit_left{false};   // 驾驶舱歌词位置：false=右侧 true=左侧
 std::atomic<bool> g_wrap_enabled{false};   // 长句自动换行
 std::atomic<int> g_lyric_spacing{1};       // 0紧凑 1标准 2宽松
 std::atomic<int> g_lyric_linger{1};        // 0短 1标准 2长（停留/淡出）
@@ -2339,12 +2300,12 @@ static void nm_multiline(JNIEnv *env, jobject tv) {
 }
 
 static const char *nm_style_name(int i) {
-  static const char *n[] = {"经典", "波浪", "呼吸", "弹跳", "扫光", "抖动", "Folia"};
-  return (i >= 0 && i < 7) ? n[i] : "经典";
+  static const char *n[] = {"经典", "波浪", "呼吸", "弹跳", "扫光", "抖动", "Folia", "文闪"};
+  return (i >= 0 && i < 8) ? n[i] : "经典";
 }
 static const char *nm_theme_name(int i) {
-  static const char *n[] = {"青", "粉紫", "橙金", "青绿", "纯白", "Dango原版", "彩虹"};
-  return (i >= 0 && i < 7) ? n[i] : "青";
+  static const char *n[] = {"青", "粉紫", "橙金", "青绿", "纯白", "彩虹"};
+  return (i >= 0 && i < 6) ? n[i] : "青";
 }
 
 void nm_close(JNIEnv *env);
@@ -2521,25 +2482,7 @@ static void weblogin_from_setcookies(const std::string &, const std::string &) {
 void login_bodian_start() {}
 
 
-void nm_open(JNIEnv *env) {
-  if (g_nm_page == 2) g_nm_page = 0;   // 网易云入口已关闭
-  // 原生点击方案不可用（启动器悬浮层截走触摸），保持手动判定
-  // if (!g_nm_native_touch.load() && env) nm_setup_native_touch(env);
-  if (!env || g_nm_on.load()) return;
-  if (!g_overlay_activity) { flog("nmenu: no activity"); return; }
-  if (g_phys_w.load() <= 0) { query_display_size(env); }
-  g_nm_pw = g_phys_w.load() > 0 ? g_phys_w.load() : 2400;
-  g_nm_ph = g_phys_h.load() > 0 ? g_phys_h.load() : 1200;
-  const int pw = g_nm_pw, ph = g_nm_ph;
-  const int cardW = pw * 3 / 4, cardH = ph * 3 / 4;
-  const int cx = (pw - cardW) / 2, cy = (ph - cardH) / 2;
-  g_nm_card_x = cx; g_nm_card_y = cy; g_nm_card_w = cardW; g_nm_card_h = cardH;
-
-  jclass flCls = env->FindClass("android/widget/FrameLayout");
-  jmethodID flCtor = flCls ? env->GetMethodID(flCls, "<init>", "(Landroid/content/Context;)V") : nullptr;
-  jobject root = flCtor ? env->NewObject(flCls, flCtor, g_overlay_activity) : nullptr;
-  if (!root) { env->ExceptionClear(); flog("nmenu: no root"); return; }
-
+static void nm_build_content(JNIEnv *env, jobject root, int cx, int cy, int cardW, int cardH) {
   { std::lock_guard<std::mutex> lk(g_nm_mu); g_nm_btns.clear(); }
   // 卡片背景
   jobject card = nm_text(env, g_overlay_activity, "", 1.0f, 0);
@@ -2613,7 +2556,7 @@ void nm_open(JNIEnv *env) {
       jobject lbl1 = nm_text(env, g_overlay_activity, "歌词样式", 24, 0xFFB9B9B9);
       nm_add_view(env, root, lbl1, contentX, y, contentW, 30); y += 34;
       const int cw3 = (contentW - 3 * 14) / 4;
-      for (int i = 0; i < 7; ++i) {
+      for (int i = 0; i < 8; ++i) {
         const int col = i % 4, row = i / 4;
         nm_button(env, root, g_overlay_activity, 10 + i, contentX + (cw3 + 14) * col,
                   y + row * 72, cw3, 66, nm_style_name(i), 24);
@@ -2624,7 +2567,7 @@ void nm_open(JNIEnv *env) {
       jobject lbl2 = nm_text(env, g_overlay_activity, "主题色", 24, 0xFFB9B9B9);
       nm_add_view(env, root, lbl2, contentX, y, contentW, 30); y += 34;
       const int cw4 = (contentW - 3 * 14) / 4;
-      for (int i = 0; i < 7; ++i) {
+      for (int i = 0; i < 6; ++i) {
         const int col = i % 4, row = i / 4;
         nm_button(env, root, g_overlay_activity, 20 + i, contentX + (cw4 + 14) * col,
                   y + row * 72, cw4, 66, nm_theme_name(i), 24);
@@ -2673,6 +2616,7 @@ void nm_open(JNIEnv *env) {
     {
       nm_button(env, root, g_overlay_activity, 130, contentX, y, contentW, 68,
                 g_online_lyrics.load() ? "联网歌词：开" : "联网歌词：关（仅用本地 .lrc）", 26);
+      y += 68 + 10;   // 给后面的同步/位置行留出空间（原来漏了这行导致重叠）
     }
     {
       const int bw5p = (contentW - 2 * 14) / 3;
@@ -2688,6 +2632,19 @@ void nm_open(JNIEnv *env) {
         nm_button(env, root, g_overlay_activity, 105 + i, contentX + (bw5p + 14) * i, y, bw5p, 70, ps[i], 26);
       y += 70 + 10;
     }
+    nm_button(env, root, g_overlay_activity, 132, contentX, y, contentW, 72,
+              g_show_cockpit.load() ? "驾驶舱歌词：开" : "驾驶舱歌词：关", 26);
+    y += 72 + 10;
+    {
+      const int sw = (contentW - 2 * 14) / 3;
+      nm_button(env, root, g_overlay_activity, 133, contentX, y, sw, 68, "驾驶舱字号 -", 24);
+      snprintf(buf, sizeof(buf), "驾驶舱字号 %d%%", g_cockpit_scale.load());
+      nm_button(env, root, g_overlay_activity, 134, contentX + sw + 14, y, sw, 68, buf, 24);
+      nm_button(env, root, g_overlay_activity, 135, contentX + (sw + 14) * 2, y, sw, 68, "驾驶舱字号 +", 24);
+      y += 68 + 10;
+    }
+    nm_button(env, root, g_overlay_activity, 136, contentX, y, contentW, 68,
+              g_cockpit_left.load() ? "驾驶舱位置：左" : "驾驶舱位置：右", 26);
   } else if (g_nm_page == 3) {
     if (g_local_tracks.empty()) { auto_import_music(); extract_zips_in_music_dir(); scan_local_music(); }
     {
@@ -2763,6 +2720,28 @@ void nm_open(JNIEnv *env) {
     }
   }
 
+}
+
+void nm_open(JNIEnv *env) {
+  if (g_nm_page == 2) g_nm_page = 0;   // 网易云入口已关闭
+  // 原生点击方案不可用（启动器悬浮层截走触摸），保持手动判定
+  // if (!g_nm_native_touch.load() && env) nm_setup_native_touch(env);
+  if (!env || g_nm_on.load()) return;
+  if (!g_overlay_activity) { flog("nmenu: no activity"); return; }
+  if (g_phys_w.load() <= 0) { query_display_size(env); }
+  g_nm_pw = g_phys_w.load() > 0 ? g_phys_w.load() : 2400;
+  g_nm_ph = g_phys_h.load() > 0 ? g_phys_h.load() : 1200;
+  const int pw = g_nm_pw, ph = g_nm_ph;
+  const int cardW = pw * 3 / 4, cardH = ph * 3 / 4;
+  const int cx = (pw - cardW) / 2, cy = (ph - cardH) / 2;
+  g_nm_card_x = cx; g_nm_card_y = cy; g_nm_card_w = cardW; g_nm_card_h = cardH;
+
+  jclass flCls = env->FindClass("android/widget/FrameLayout");
+  jmethodID flCtor = flCls ? env->GetMethodID(flCls, "<init>", "(Landroid/content/Context;)V") : nullptr;
+  jobject root = flCtor ? env->NewObject(flCls, flCtor, g_overlay_activity) : nullptr;
+  if (!root) { env->ExceptionClear(); flog("nmenu: no root"); return; }
+
+  nm_build_content(env, root, cx, cy, cardW, cardH);
   // 窗口
   jclass wmpCls = env->FindClass("android/view/WindowManager$LayoutParams");
   jmethodID wmpCtor = wmpCls ? env->GetMethodID(wmpCls, "<init>", "(IIIII)V") : nullptr;
@@ -2810,6 +2789,21 @@ void nm_open(JNIEnv *env) {
   g_menu_soft.store(false);
   nm_update(env);   // 打开时刷新一次所有按钮状态/高亮
   flog("nmenu1200: page=%d opened (%dx%d card %dx%d)", g_nm_page, pw, ph, cardW, cardH);
+}
+
+void nm_rebuild(JNIEnv *env) {
+  if (!env) return;
+  if (!g_nm_on.load() || !g_nm_root) { nm_open(env); return; }
+  jclass vgCls = env->FindClass("android/view/ViewGroup");
+  jmethodID rav = vgCls ? env->GetMethodID(vgCls, "removeAllViews", "()V") : nullptr;
+  if (rav) env->CallVoidMethod(g_nm_root, rav);
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  const int pw = g_nm_pw, ph = g_nm_ph;
+  const int cardW = pw * 3 / 4, cardH = ph * 3 / 4;
+  const int cx = (pw - cardW) / 2, cy = (ph - cardH) / 2;
+  g_nm_card_x = cx; g_nm_card_y = cy; g_nm_card_w = cardW; g_nm_card_h = cardH;
+  nm_build_content(env, g_nm_root, cx, cy, cardW, cardH);
+  nm_update(env);
 }
 
 void nm_close(JNIEnv *env) {
@@ -3021,9 +3015,12 @@ void nm_update(JNIEnv *env) {
       case 44: snprintf(buf, sizeof(buf), "球 %d%%", g_ball_scale.load()); nm_set_text(env, b.tvGlobal, buf, col); break;
       case 111: snprintf(buf, sizeof(buf), "提前 %dms", g_line_lead.load()); nm_set_text(env, b.tvGlobal, buf, col); break;
       case 130: nm_set_text(env, b.tvGlobal, g_online_lyrics.load() ? "联网歌词：开" : "联网歌词：关（仅用本地 .lrc）", col); break;
+      case 132: nm_set_text(env, b.tvGlobal, g_show_cockpit.load() ? "驾驶舱歌词：开" : "驾驶舱歌词：关", col); break;
+      case 134: snprintf(buf, sizeof(buf), "驾驶舱字号 %d%%", g_cockpit_scale.load()); nm_set_text(env, b.tvGlobal, buf, col); break;
+      case 136: nm_set_text(env, b.tvGlobal, g_cockpit_left.load() ? "驾驶舱位置：左" : "驾驶舱位置：右", col); break;
       default:
-        if (b.id >= 10 && b.id <= 16) nm_set_text(env, b.tvGlobal, nm_style_name(b.id - 10), (g_lyric_style.load() == b.id - 10) ? 0xFF7FE7FF : 0xFFEDEDED);
-        else if (b.id >= 20 && b.id <= 26) nm_set_text(env, b.tvGlobal, nm_theme_name(b.id - 20), (g_lyric_theme.load() == b.id - 20) ? 0xFF7FE7FF : 0xFFEDEDED);
+        if (b.id >= 10 && b.id <= 17) nm_set_text(env, b.tvGlobal, nm_style_name(b.id - 10), (g_lyric_style.load() == b.id - 10) ? 0xFF7FE7FF : 0xFFEDEDED);
+        else if (b.id >= 20 && b.id <= 25) nm_set_text(env, b.tvGlobal, nm_theme_name(b.id - 20), (g_lyric_theme.load() == b.id - 20) ? 0xFF7FE7FF : 0xFFEDEDED);
         break;
     }
   }
@@ -3049,7 +3046,11 @@ void nm_selfheal(JNIEnv *env) {
   if (g_nm_wm) env->DeleteGlobalRef(g_nm_wm);
   if (g_nm_wmp) env->DeleteGlobalRef(g_nm_wmp);
   g_nm_root = nullptr; g_nm_wm = nullptr; g_nm_wmp = nullptr;
-  { std::lock_guard<std::mutex> lk(g_nm_mu); g_nm_btns.clear(); }
+  {
+    std::lock_guard<std::mutex> lk(g_nm_mu);
+    for (auto &b : g_nm_btns) if (b.tvGlobal) env->DeleteGlobalRef(b.tvGlobal);
+    g_nm_btns.clear();
+  }
 }
 
 int nm_hit_test(float x, float y) {
@@ -3105,7 +3106,7 @@ void nm_tap(JNIEnv *env, float x, float y) {
       if (g_local_delete_mode.load()) {
         if (g_local_pending.load() != idx) {
           g_local_pending.store(idx);
-          nm_close(env); nm_open(env);
+          nm_rebuild(env);
           return;
         }
         const std::string p2 = g_local_tracks[(size_t)idx].second;
@@ -3117,23 +3118,22 @@ void nm_tap(JNIEnv *env, float x, float y) {
         } else {
           flog("local: delete failed %s", p2.c_str());
         }
-        nm_close(env); nm_open(env);
+        nm_rebuild(env);
         return;
       }
       play_local_track(idx);
-      nm_close(env); nm_open(env);
+      nm_rebuild(env);
       return;
     }
-    case 78: g_local_page = 0; auto_import_music(); extract_zips_in_music_dir(); scan_local_music(); g_local_pending.store(-1); nm_close(env); nm_open(env); return;
-    case 96: g_local_delete_mode.store(!g_local_delete_mode.load()); g_local_pending.store(-1); nm_close(env); nm_open(env); return;
+    case 78: g_local_page = 0; auto_import_music(); extract_zips_in_music_dir(); scan_local_music(); g_local_pending.store(-1); nm_rebuild(env); return;
+    case 96: g_local_delete_mode.store(!g_local_delete_mode.load()); g_local_pending.store(-1); nm_rebuild(env); return;
     case 95: break;
-    case 90: if (g_local_page > 0) --g_local_page; g_local_pending.store(-1); nm_close(env); nm_open(env); return;
-    case 91: if ((g_local_page + 1) * 10 < (int)g_local_tracks.size()) ++g_local_page; g_local_pending.store(-1); nm_close(env); nm_open(env); return;
+    case 90: if (g_local_page > 0) --g_local_page; g_local_pending.store(-1); nm_rebuild(env); return;
+    case 91: if ((g_local_page + 1) * 10 < (int)g_local_tracks.size()) ++g_local_page; g_local_pending.store(-1); nm_rebuild(env); return;
     case 60: case 61: case 62: case 63: case 64: {
       static const int catPage2[5] = {0, 1, 5, 3, 4};
       g_nm_page = catPage2[hit - 60];
-      nm_close(env);
-      nm_open(env);
+      nm_rebuild(env);
       return;
     }
     case 1: on_play_pause({}, 0, 0.0f); break;
@@ -3145,7 +3145,7 @@ void nm_tap(JNIEnv *env, float x, float y) {
         int nx = (lc + dir + n) % n;
         flog("local: %s -> idx=%d", dir < 0 ? "prev" : "next", nx);
         play_local_track(nx);
-        nm_close(env); nm_open(env);
+        nm_rebuild(env);
         return;
       }
       if (hit == 2) g_switch_req.store((g_song_idx.load() + kSongCount - 1) % kSongCount);
@@ -3163,6 +3163,17 @@ void nm_tap(JNIEnv *env, float x, float y) {
     case 130:
       g_online_lyrics.store(!g_online_lyrics.load());
       flog("online lyrics -> %d", (int)g_online_lyrics.load());
+      break;
+    case 132:
+      g_show_cockpit.store(!g_show_cockpit.load());
+      flog("cockpit lyrics -> %d", (int)g_show_cockpit.load());
+      break;
+    case 133: g_cockpit_scale.store(std::max(40, g_cockpit_scale.load() - 10)); flog("cockpit size %d", g_cockpit_scale.load()); break;
+    case 134: g_cockpit_scale.store(100); break;
+    case 135: g_cockpit_scale.store(std::min(220, g_cockpit_scale.load() + 10)); flog("cockpit size %d", g_cockpit_scale.load()); break;
+    case 136:
+      g_cockpit_left.store(!g_cockpit_left.load());
+      flog("cockpit side -> %s", g_cockpit_left.load() ? "left" : "right");
       break;
     case 110: g_line_lead.store(std::max(0, g_line_lead.load() - 100)); flog("lead: %d", g_line_lead.load()); break;
     case 111: g_line_lead.store(260); flog("lead: reset"); break;
@@ -3263,7 +3274,7 @@ void nm_tap(JNIEnv *env, float x, float y) {
       break;
     }
     default:
-      if (hit >= 10 && hit <= 16) {
+      if (hit >= 10 && hit <= 17) {
         g_lyric_style.store(hit - 10);
         g_preview_until.store(0);
       } else if (hit >= 20 && hit <= 26) {
@@ -5447,6 +5458,50 @@ struct LSlot {
   bool active = false;
 };
 
+// 平滑播放位置：MediaPlayer 位置约每 120ms 才刷新一次，
+// 在两次采样之间按经过时间补齐，让文闪 / 逐字高亮按帧平滑推进。
+static int smooth_play_pos_ms() {
+  const int raw = g_pos_ms.load();
+  static int last_raw = -1;
+  static long long last_change = 0;
+  static long long last_out = 0;
+  const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  if (raw != last_raw || last_change == 0) {
+    last_raw = raw;
+    last_change = now;
+    last_out = raw;
+  } else {
+    long long elapsed = now - last_change;
+    if (elapsed < 0) elapsed = 0;
+    if (elapsed > 150) elapsed = 150;
+    const long long target = raw + (g_paused.load() ? 0 : elapsed);
+    if (target >= last_out) last_out = target;
+    else if (target < last_out - 40) last_out = target;   // 跳转/暂停回退时对齐
+  }
+  return (int)last_out;
+}
+
+// 歌词逐字宽度估算（单位 em）：按字符实际宽窄区分，避免英文字母互相重叠
+static float lyric_char_w(const char *p) {
+  const unsigned char c = (unsigned char)*p;
+  if (c >= 0xF0) return 1.0f;
+  if (c >= 0xE0) return 1.0f;
+  if (c >= 0xC0) return 0.86f;
+  switch (c) {
+    case ' ': return 0.30f;
+    case 'i': case 'l': case 'I': case '1': case '!': case '.': case ',': case ':':
+    case ';': case '|': case '\'': case '`': return 0.30f;
+    case 'j': case 't': case 'f': case 'r': case '(': case ')': case '[': case ']':
+    case '{': case '}': case '-': case 'J': return 0.40f;
+    case 'm': case 'w': case 'M': case 'W': return 0.88f;
+    default: break;
+  }
+  if (c >= 'A' && c <= 'Z') return 0.66f;
+  if (c >= '0' && c <= '9') return 0.58f;
+  return 0.58f;
+}
+
 void draw_loop() {
   uint64_t n = 0;
   bool anchor_set = false, auto_paused = false;
@@ -5539,7 +5594,7 @@ void draw_loop() {
           if (!g_in_world.load() && g_inst.load()) { g_in_world.store(true); flog("world: entered"); }
 
           const float cx = cs.world[12], cy = cs.world[13], cz = cs.world[14];
-          int pos = g_pos_ms.load();
+          int pos = smooth_play_pos_ms();
           if (pos < 0) pos = now_ms % 1000000;
           pos += g_lyric_sync_ms.load();   // 歌词同步校准
           if (pos < 0) pos = 0;
@@ -5645,13 +5700,12 @@ void draw_loop() {
           }
 
           uint32_t th_sung = 0x6FE7FFu, th_glow = 0x00FFD0u, th_ung = 0xF2F2F2u, th_tr = 0xBFE9DFu;
-          const bool th_rainbow = g_lyric_theme.load() == 6;
+          const bool th_rainbow = g_lyric_theme.load() == 5;
           switch (g_lyric_theme.load()) {
             case 1: th_sung = 0xFF9BD2u; th_glow = 0xFF6EC7u; th_ung = 0xF7EAF5u; th_tr = 0xFFD1E8u; break;
             case 2: th_sung = 0xFFC46Bu; th_glow = 0xFF9E3Du; th_ung = 0xFFF6E6u; th_tr = 0xFFD9A8u; break;
             case 3: th_sung = 0x7BFFC4u; th_glow = 0x2FE08Fu; th_ung = 0xF0FFF8u; th_tr = 0xB8F5D9u; break;
             case 4: th_sung = 0xFFFFFFu; th_glow = 0xAAAAAAu; th_ung = 0xF2F2F2u; th_tr = 0xC8C8C8u; break;
-            case 5: th_sung = 0xFFE9DCu; th_glow = 0xFFC9A8u; th_ung = 0xF7E1D7u; th_tr = 0x803D66u; break;
             default: break;
           }
           // 每槽弹簧偏移（维持 stayOnScreen / 近似 above-ground）
@@ -5667,20 +5721,22 @@ void draw_loop() {
             float units = 0;
             for (const char *p = slot.text.c_str(); *p;) {
               unsigned char c = (unsigned char)*p;
-              int len = 1; float w = 0.55f;
-              if (c >= 0xF0) { len = 4; w = 1.0f; }
-              else if (c >= 0xE0) { len = 3; w = 1.0f; }
-              else if (c >= 0xC0) { len = 2; w = 0.85f; }
+              int len = 1; float w = lyric_char_w(p);
+              if (c >= 0xF0) len = 4;
+              else if (c >= 0xE0) len = 3;
+              else if (c >= 0xC0) len = 2;
               chars.push_back({p, len, w});
               units += w; p += len;
             }
             const int nchars = (int)chars.size();
             float frac = 0.0f;
+            float hlDurMs = 1.0f;
             if (allow_highlight) {
               // 分母取 min(下一句间隔, 估算演唱时长)：让高亮跟“唱”同步，
               // 而不是跟两句之间的间隔同步（间隔往往比唱得长/短）
               float d = (float)(slot.end_ms - slot.start_ms);
               if (slot.est_ms > 0 && (float)slot.est_ms < d) d = (float)slot.est_ms;
+              hlDurMs = d > 1.0f ? d : 1.0f;
               frac = d > 1.0f ? (float)(pos - slot.start_ms) / d : 0.0f;
               frac = std::fmax(0.0f, std::fmin(1.0f, frac));
             }
@@ -5705,6 +5761,14 @@ void draw_loop() {
                 return std::fmax(0.0f, std::fmin(1.0f, (relPos - stRel) / du2));
               }
               return std::fmax(0.0f, std::fmin(1.0f, frac * (float)nchars - (float)i));
+            };
+            // 该字“开始演唱”至今的毫秒数（未开始为负）—— 文闪样式用
+            auto charAge = [&](int i) -> float {
+              if (yrcOff >= 0 && i >= 0 && i < yrcCnt && yrcOff + i < kMaxYrcChars) {
+                const float relPos = (float)(pos - slot.start_ms) + 30.0f;
+                return relPos - (float)(g_yrc_cs[yrcOff + i] - yrcLineStart);
+              }
+              return ((float)pos - (float)slot.start_ms - hlDurMs * ((float)i / std::fmax(1.0f, (float)nchars))) ;
             };
             float world_per_unit = 0.40f * slot.scale * sc * ((float)g_lyric_scale.load() / 100.0f);
             // 每帧从当前相机计算文字基线（billboard），避免缓存基向量在服务器世界退化导致叠字
@@ -5959,21 +6023,44 @@ void draw_loop() {
                         if (frame != 0.0f) { a_glow1b = af / 4; a_glow2b = af / 3; }
                       }
                     }
+                    bool flash_hide = false;
+                    uint32_t afF = af;
+                    if (style == 7) {
+                      if (allow_highlight) {
+                        const float ageMs = charAge(idxc);
+                        if (ageMs < 0.0f) {
+                          flash_hide = true;
+                        } else {
+                          // 文闪：出现瞬间放大到 1.55 倍，160ms 内弹回（绕字中心缩放）
+                          const float t = ageMs / 160.0f;
+                          const float back = std::fmax(0.0f, 1.0f - t);
+                          const float popScale = 1.0f + 0.55f * back * back;
+                          gx2 -= (glyph2 * (popScale - 1.0f)) * chd.w * 0.5f;
+                          gy2 -= (glyph2 * (popScale - 1.0f)) * 0.5f;
+                          glyph2 *= popScale;
+                          const float aa = std::fmin(1.0f, t * 3.0f);
+                          afF = (uint32_t)((float)af * aa);
+                          a_glow1b = (uint32_t)((float)a_glow1b * aa);
+                          a_glow2b = (uint32_t)((float)a_glow2b * aa);
+                        }
+                      }
+                    }
+                    if (!flash_hide) {
                     cmds.push_back(text(ch, gx2 - glyph2 * 0.05f, gy2 + glyph2 * 0.05f, glyph2,
-                                        ((af / 2) << 24) | 0x000000u));
+                                        ((afF / 2) << 24) | 0x000000u));
                     cmds.push_back(text(ch, gx2 + glyph2 * 0.05f, gy2 - glyph2 * 0.05f, glyph2,
-                                        ((af / 3) << 24) | 0x00101010u));
+                                        ((afF / 3) << 24) | 0x00101010u));
                     cmds.push_back(text(ch, gx2 - glyph2 * 0.06f, gy2 - glyph2 * 0.06f, glyph2 * 1.14f,
                                         (a_glow1b << 24) | glow_rgb));
                     cmds.push_back(text(ch, gx2 - glyph2 * 0.03f, gy2 - glyph2 * 0.03f, glyph2 * 1.06f,
                                         (a_glow2b << 24) | 0x00C8B0u));
                     if (g_glow_strong.load() && !dim) {
                       cmds.push_back(text(ch, gx2 - glyph2 * 0.09f, gy2 - glyph2 * 0.09f, glyph2 * 1.30f,
-                                          ((af / 3) << 24) | glow_rgb));
+                                          ((afF / 3) << 24) | glow_rgb));
                       cmds.push_back(text(ch, gx2 - glyph2 * 0.14f, gy2 - glyph2 * 0.14f, glyph2 * 1.48f,
-                                          ((af / 6) << 24) | glow_rgb));
+                                          ((afF / 6) << 24) | glow_rgb));
                     }
-                    uint32_t af2 = af;
+                    uint32_t af2 = afF;
                     if (style == 6) {
                       const float vf = std::fmin(1.0f, std::fmin(sy / (s.height * 0.18f),
                                                                 (s.height - sy) / (s.height * 0.18f)));
@@ -5981,6 +6068,8 @@ void draw_loop() {
                     }
                     cmds.push_back(text(ch, gx2, gy2, glyph2, (af2 << 24) | rgb));
                     if (idxc == 0) { px0 = sx; py0 = sy; }
+                    }
+
                   }
                 }
                 cursor += chd.w;
@@ -6066,33 +6155,184 @@ void draw_loop() {
         }
       }
 
-      // ---- 玻璃播放条（HUD 近似） ----
-      if (g_show_player.load()) {
-        const float pw2 = s.width > 1600 ? 980.0f : 760.0f;
-        const float ph2 = 74.0f;
-        const float px2 = (s.width - pw2) * 0.5f;
-        const float py2 = 24.0f;
-        pl::modmenu::DrawCommand bg{};
-        bg.type = 3; bg.x = px2; bg.y = py2; bg.w = pw2; bg.h = ph2;
-        bg.color = 0xCC0D1816u;
-        cmds.push_back(bg);
-        pl::modmenu::DrawCommand border{};
-        border.type = 1; border.x = px2; border.y = py2; border.w = pw2; border.h = ph2;
-        border.color = 0x887FE7FFu;
-        cmds.push_back(border);
-        std::string title = get_now_title();
-        if (title.empty() && g_song_idx.load() >= 0 && g_song_idx.load() < kSongCount) title = kSongs[g_song_idx.load()].name;
-        cmds.push_back(text("♪ " + title, px2 + 18.0f, py2 + 10.0f, 26.0f, 0xFFEFFFFAu));
-        const int dur = g_dur_ms.load() > 0 ? g_dur_ms.load() : 1;
-        const float prog = std::fmax(0.0f, std::fmin(1.0f, (float)g_pos_ms.load() / (float)dur));
-        pl::modmenu::DrawCommand track{};
-        track.type = 3; track.x = px2 + 18.0f; track.y = py2 + ph2 - 22.0f;
-        track.w = pw2 - 36.0f; track.h = 8.0f; track.color = 0x33FFFFFF;
-        cmds.push_back(track);
-        pl::modmenu::DrawCommand fill{};
-        fill.type = 3; fill.x = px2 + 18.0f; fill.y = py2 + ph2 - 22.0f;
-        fill.w = (pw2 - 36.0f) * prog; fill.h = 8.0f; fill.color = 0xFF7FE7FFu;
-        cmds.push_back(fill);
+      // ---- 驾驶舱歌词（屏幕右侧竖排，当前行放大、逐字点亮、带光晕） ----
+      if (g_show_cockpit.load() && (g_audio_started.load() || g_paused.load())) {
+        int cpos = smooth_play_pos_ms() + g_lyric_sync_ms.load();
+        if (cpos < 0) cpos = 0;
+        struct CLine { int off; int ms; std::string text; };
+        std::vector<CLine> win;
+        std::string trText;
+        int curStartMs = 0, curNextMs = 0;
+        bool haveCur = false;
+        {
+          std::lock_guard<std::mutex> lk(g_lrc_mu);
+          const size_t n = g_lrc.size();
+          if (n > 0) {
+            const size_t idx = lrc_index_nolock(cpos + g_line_lead.load());
+            if (idx != (size_t)-1) {
+              curStartMs = g_lrc[idx].ms;
+              curNextMs = (idx + 1 < n) ? g_lrc[idx + 1].ms : 0;
+              haveCur = true;
+              for (int k = -2; k <= 3; ++k) {
+                const int j = (int)idx + k;
+                if (j < 0 || j >= (int)n) continue;
+                CLine cl; cl.off = k; cl.ms = g_lrc[(size_t)j].ms; cl.text = g_lrc[(size_t)j].text;
+                if (!cl.text.empty()) win.push_back(cl);
+              }
+            }
+          }
+        }
+        int curEstMs = 1000, curEndMs = 0;
+        if (haveCur) {
+          int chars_n = 0;
+          for (auto &cl : win) if (cl.off == 0) {
+            for (unsigned char ch : cl.text) if ((ch & 0xC0) != 0x80) ++chars_n;
+            break;
+          }
+          curEstMs = chars_n * g_pace_ms.load() + 250;
+          if (curEstMs < 1000) curEstMs = 1000;
+          if (curEstMs > 15000) curEstMs = 15000;
+          const int nextStart = curNextMs > 0 ? curNextMs : curStartMs + curEstMs;
+          curEndMs = (nextStart - curStartMs > curEstMs * 2) ? curStartMs + curEstMs : nextStart;
+        }
+        if (haveCur && !win.empty()) {
+          const bool inGap = cpos > curEndMs;   // 间奏/空白：不隐藏，只是不高亮
+          if (g_show_trans.load()) {
+            std::lock_guard<std::mutex> tl(g_trans_mu);
+            for (auto &it : g_trans_lines) {
+              if (it.first == curStartMs) { trText = it.second; break; }
+              const int dd = it.first - curStartMs;
+              if (dd >= -500 && dd <= 500 && trText.empty()) trText = it.second;
+            }
+          }
+          // 主题色
+          uint32_t cSung = 0x6FE7FFu, cGlow = 0x00FFD0u, cUng = 0xF2F2F2u;
+          const bool cRainbow = g_lyric_theme.load() == 5;
+          switch (g_lyric_theme.load()) {
+            case 1: cSung = 0xFF9BD2u; cGlow = 0xFF6EC7u; cUng = 0xF7EAF5u; break;
+            case 2: cSung = 0xFFC46Bu; cGlow = 0xFF9E3Du; cUng = 0xFFF6E6u; break;
+            case 3: cSung = 0x7BFFC4u; cGlow = 0x2FE08Fu; cUng = 0xF0FFF8u; break;
+            case 4: cSung = 0xFFFFFFu; cGlow = 0xAAAAAAu; cUng = 0xF2F2F2u; break;
+            default: break;
+          }
+          float cfrac = 0.0f;
+          {
+            int span = (curNextMs > curStartMs) ? (curNextMs - curStartMs) : curEstMs;
+            if (curEstMs > 0 && curEstMs < span) span = curEstMs;
+            if (span < 1) span = 1;
+            cfrac = std::fmax(0.0f, std::fmin(1.0f, (float)(cpos - curStartMs) / (float)span));
+          }
+          const float cscale = std::fmax(0.3f, (float)g_cockpit_scale.load() / 100.0f);
+          const float curSize = 42.0f * cscale;
+          const float othSize = 27.0f * cscale;
+          const float rowH = curSize * 1.5f;
+          const bool cLeft = g_cockpit_left.load();
+          const float cEdge = cLeft ? (s.width * 0.005f) : (s.width - s.width * 0.005f);
+          const float rightEdge = cEdge;   // 兼容下面引用
+          const float maxW = s.width * 0.44f;
+          const float centerY = s.height * 0.46f;
+          const float cNowSec = (float)((std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now().time_since_epoch()).count() % 1000000) / 1000.0);
+          struct CCh { const char *p; int len; float w; };
+          for (auto &cl : win) {
+            const bool isCur = (cl.off == 0);
+            const float size = isCur ? curSize : othSize;
+            const float alpha = isCur ? 1.0f : (std::abs(cl.off) == 1 ? 0.50f : 0.26f);
+            float y = centerY + (float)cl.off * rowH - size * 0.5f;
+            if (!isCur) y -= 0.0f;
+            std::vector<CCh> chs;
+            float total = 0.0f;
+            for (const char *p = cl.text.c_str(); *p;) {
+              unsigned char c = (unsigned char)*p;
+              int len = 1; float w = lyric_char_w(p);
+              if (c >= 0xF0) len = 4;
+              else if (c >= 0xE0) len = 3;
+              else if (c >= 0xC0) len = 2;
+              chs.push_back({p, len, w});
+              total += w; p += len;
+            }
+            if (total <= 0.0f) continue;
+            float px = cLeft ? cEdge : (cEdge - total * size);
+            if (cLeft) {
+              if (px + total * size > maxW) px = maxW - total * size;   // 防止过长溢出到屏幕右半
+            } else {
+              if (px < s.width - maxW) px = s.width - maxW;   // 防止过长溢出到屏幕左半
+            }
+            const int nch = (int)chs.size();
+            int i = 0;
+            for (auto &cc : chs) {
+              std::string_view ch(cc.p, (size_t)cc.len);
+              uint32_t col = cUng;
+              if (isCur && !inGap) {
+                const float k = std::fmax(0.0f, std::fmin(1.0f, cfrac * (float)nch - (float)i));
+                if (cRainbow) {
+                  const float hue = fmodf(cNowSec * 0.28f + (float)i * 0.045f, 1.0f);
+                  const float h6 = hue * 6.0f;
+                  const int hi = (int)h6;
+                  const float f2 = h6 - (float)hi;
+                  const float v = 0.95f, s2 = 0.85f;
+                  float r = 0, g = 0, b = 0;
+                  const float p2 = v * (1 - s2), q = v * (1 - s2 * f2), t2 = v * (1 - s2 * (1 - f2));
+                  switch (hi % 6) {
+                    case 0: r=v; g=t2; b=p2; break;
+                    case 1: r=q; g=v; b=p2; break;
+                    case 2: r=p2; g=v; b=t2; break;
+                    case 3: r=p2; g=q; b=v; break;
+                    case 4: r=t2; g=p2; b=v; break;
+                    default: r=v; g=p2; b=q; break;
+                  }
+                  col = (((uint32_t)(r * 255)) << 16) | (((uint32_t)(g * 255)) << 8) | (uint32_t)(b * 255);
+                } else {
+                  const int r0 = (cUng >> 16) & 0xFF, g0 = (cUng >> 8) & 0xFF, b0 = cUng & 0xFF;
+                  const int r1 = (cSung >> 16) & 0xFF, g1 = (cSung >> 8) & 0xFF, b1 = cSung & 0xFF;
+                  col = ((uint32_t)(r0 + (r1 - r0) * k) << 16) | ((uint32_t)(g0 + (g1 - g0) * k) << 8) |
+                        (uint32_t)(b0 + (b1 - b0) * k);
+                }
+              }
+              const uint8_t a8 = (uint8_t)(std::fmax(0.0f, std::fmin(1.0f, alpha)) * 255.0f + 0.5f);
+              // 阴影（增强可读性）
+              cmds.push_back(text(ch, px + 1.5f, y + 1.5f, size, ((uint32_t)(a8 / 2) << 24) | 0x000000u));
+              if (isCur && !inGap && g_glow_strong.load()) {
+                cmds.push_back(text(ch, px - size * 0.04f, y - size * 0.04f, size * 1.12f,
+                                    ((uint32_t)(a8 / 4) << 24) | (cGlow & 0xFFFFFFu)));
+              }
+              cmds.push_back(text(ch, px, y, size, ((uint32_t)a8 << 24) | (col & 0xFFFFFFu)));
+              px += cc.w * size;
+              ++i;
+            }
+            if (isCur && !trText.empty()) {
+              // 翻译副行：右对齐放在当前行正下方；太长就直接不显示
+              const float trSize = 22.0f * cscale;
+              const float tmaxW = s.width * 0.44f;
+              struct TCh { const char *p; int len; float w; };
+              std::vector<TCh> tchs;
+              float tw = 0.0f;
+              bool tooLong = false;
+              for (const char *p = trText.c_str(); *p;) {
+                unsigned char c = (unsigned char)*p;
+                int len = 1; float w = lyric_char_w(p);
+                if (c >= 0xF0) len = 4;
+                else if (c >= 0xE0) len = 3;
+                else if (c >= 0xC0) len = 2;
+                tchs.push_back({p, len, w});
+                tw += w;
+                if (tw * trSize > tmaxW) { tooLong = true; break; }
+                p += len;
+              }
+              if (!tooLong) {
+                float tpx = cLeft ? cEdge : (cEdge - tw * trSize);
+                const float ty = centerY + size * 0.5f + 4.0f;
+                for (auto &tc : tchs) {
+                  std::string_view ch(tc.p, (size_t)tc.len);
+                  const uint8_t ta = 0xCC;
+                  cmds.push_back(text(ch, tpx + 1.2f, ty + 1.2f, trSize, ((uint32_t)(ta / 2) << 24) | 0x000000u));
+                  cmds.push_back(text(ch, tpx, ty, trSize, ((uint32_t)ta << 24) | 0x00BFE9DFu));
+                  tpx += tc.w * trSize;
+                }
+              }
+            }
+          }
+        }
       }
       pl::modmenu::submitDrawCommands(g_module_id, std::span<const pl::modmenu::DrawCommand>(cmds));
     }
@@ -6347,16 +6587,6 @@ static bool on_enable(JNIEnv *env, ModContext &ctx) {
     g_route_ready.store(true);
     flog("hijack: route renamed to '%s'", ours.c_str());
   }).detach();
-  std::thread([] {
-    for (int i = 0; i < 120 && !g_router.load(); ++i)
-      std::this_thread::sleep_for(std::chrono::milliseconds(250));
-    if (g_router.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(500)); setup_matcher_hooks(); }
-  }).detach();
-  std::thread([] {
-    std::this_thread::sleep_for(std::chrono::seconds(2));
-    dump_apk_assets();
-  }).detach();
-  std::thread(snapshot_worker).detach();
   return true;
 }
 

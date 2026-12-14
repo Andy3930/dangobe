@@ -30,7 +30,7 @@
 #include <csetjmp>
 #include <csignal>
 #include <unistd.h>
-static const char *kDangoVer = "6.7";   // 统一版本号（横幅/关于页共用）
+static const char *kDangoVer = "6.8";   // 统一版本号（横幅/关于页共用）
 #include <errno.h>
 
 #define TAG "DangoProbe"
@@ -2560,10 +2560,10 @@ void nm_open(JNIEnv *env) {
   const int contentW = cardW - (contentX - cx) - P;
 
   // 左侧分类
-  static const char *cats[4] = {"播放", "歌词", "本地", "关于"};
-  static const int catPage[4] = {0, 1, 3, 4};   // 网易云(2) 入口已关闭
+  static const char *cats[5] = {"播放", "歌词", "调节", "本地", "关于"};
+  static const int catPage[5] = {0, 1, 5, 3, 4};   // 调节页=5
   const int catH = 84, catGap = 14;
-  for (int i = 0; i < 4; ++i) {
+  for (int i = 0; i < 5; ++i) {
     const int by = topY + i * (catH + catGap);
     jobject b = nm_button(env, root, g_overlay_activity, 60 + i, sideX, by, sideW, catH, cats[i], 32);
     if (catPage[i] == g_nm_page) {
@@ -2646,6 +2646,8 @@ void nm_open(JNIEnv *env) {
       }
       y += 72 * 2 + 10;
     }
+  } else if (g_nm_page == 5) {
+    // 「调节」页：间距 / 停留 / 字号 / 提前 / 联网歌词
     {
       static const char *spNames[3] = {"间距 紧凑", "间距 标准", "间距 宽松"};
       const int sw2 = (contentW - 2 * 14) / 3;
@@ -3121,8 +3123,8 @@ void nm_tap(JNIEnv *env, float x, float y) {
     case 95: break;
     case 90: if (g_local_page > 0) --g_local_page; g_local_pending.store(-1); nm_close(env); nm_open(env); return;
     case 91: if ((g_local_page + 1) * 10 < (int)g_local_tracks.size()) ++g_local_page; g_local_pending.store(-1); nm_close(env); nm_open(env); return;
-    case 60: case 61: case 62: case 63: {
-      static const int catPage2[4] = {0, 1, 3, 4};
+    case 60: case 61: case 62: case 63: case 64: {
+      static const int catPage2[5] = {0, 1, 5, 3, 4};
       g_nm_page = catPage2[hit - 60];
       nm_close(env);
       nm_open(env);

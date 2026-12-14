@@ -30,7 +30,7 @@
 #include <csetjmp>
 #include <csignal>
 #include <unistd.h>
-static const char *kDangoVer = "6.8";   // 统一版本号（横幅/关于页共用）
+static const char *kDangoVer = "6.9";   // 统一版本号（横幅/关于页共用）
 #include <errno.h>
 
 #define TAG "DangoProbe"
@@ -2602,21 +2602,6 @@ void nm_open(JNIEnv *env) {
       for (int i = 0; i < 3; ++i)
         nm_button(env, root, g_overlay_activity, 97 + i, contentX + (bw5 + 14) * i, y, bw5, 70, pm[i], 26);
       y += 70 + 10;
-      const int bw6 = (contentW - 2 * 14) / 3;
-      nm_button(env, root, g_overlay_activity, 100, contentX, y, bw6, 70, "同步 -0.1s", 24);
-      char sybuf[48];
-      snprintf(sybuf, sizeof(sybuf), "同步 %+.1fs", (double)g_lyric_sync_ms.load() / 1000.0);
-      nm_button(env, root, g_overlay_activity, 101, contentX + bw6 + 14, y, bw6, 70, sybuf, 24);
-      nm_button(env, root, g_overlay_activity, 102, contentX + (bw6 + 14) * 2, y, bw6, 70, "同步 +0.1s", 24);
-      y += 70 + 10;
-      static const char *ps[3] = {"位置 近", "位置 标准", "位置 远"};
-      for (int i = 0; i < 3; ++i)
-        nm_button(env, root, g_overlay_activity, 105 + i, contentX + (bw5 + 14) * i, y, bw5, 70, ps[i], 26);
-      y += 70 + 10;
-      static const char *gl[2] = {"辉光 标准", "辉光 强"};
-      const int gw = (contentW - 14) / 2;
-      for (int i = 0; i < 2; ++i)
-        nm_button(env, root, g_overlay_activity, 108 + i, contentX + (gw + 14) * i, y, gw, 70, gl[i], 26);
     }
   } else if (g_nm_page == 1) {
     // 紧凑布局：所有行显式推进 y，避免重叠
@@ -2645,6 +2630,13 @@ void nm_open(JNIEnv *env) {
                   y + row * 72, cw4, 66, nm_theme_name(i), 24);
       }
       y += 72 * 2 + 10;
+    }
+    {
+      static const char *gl[2] = {"辉光 标准", "辉光 强"};
+      const int gw = (contentW - 14) / 2;
+      for (int i = 0; i < 2; ++i)
+        nm_button(env, root, g_overlay_activity, 108 + i, contentX + (gw + 14) * i, y, gw, 70, gl[i], 26);
+      y += 70 + 10;
     }
   } else if (g_nm_page == 5) {
     // 「调节」页：间距 / 停留 / 字号 / 提前 / 联网歌词
@@ -2681,6 +2673,20 @@ void nm_open(JNIEnv *env) {
     {
       nm_button(env, root, g_overlay_activity, 130, contentX, y, contentW, 68,
                 g_online_lyrics.load() ? "联网歌词：开" : "联网歌词：关（仅用本地 .lrc）", 26);
+    }
+    {
+      const int bw5p = (contentW - 2 * 14) / 3;
+      const int bw6 = (contentW - 2 * 14) / 3;
+      nm_button(env, root, g_overlay_activity, 100, contentX, y, bw6, 70, "同步 -0.1s", 24);
+      char sybuf[48];
+      snprintf(sybuf, sizeof(sybuf), "同步 %+.1fs", (double)g_lyric_sync_ms.load() / 1000.0);
+      nm_button(env, root, g_overlay_activity, 101, contentX + bw6 + 14, y, bw6, 70, sybuf, 24);
+      nm_button(env, root, g_overlay_activity, 102, contentX + (bw6 + 14) * 2, y, bw6, 70, "同步 +0.1s", 24);
+      y += 70 + 10;
+      static const char *ps[3] = {"位置 近", "位置 标准", "位置 远"};
+      for (int i = 0; i < 3; ++i)
+        nm_button(env, root, g_overlay_activity, 105 + i, contentX + (bw5p + 14) * i, y, bw5p, 70, ps[i], 26);
+      y += 70 + 10;
     }
   } else if (g_nm_page == 3) {
     if (g_local_tracks.empty()) { auto_import_music(); extract_zips_in_music_dir(); scan_local_music(); }

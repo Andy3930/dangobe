@@ -30,7 +30,7 @@
 #include <csetjmp>
 #include <csignal>
 #include <unistd.h>
-static const char *kDangoVer = "6.6";   // 统一版本号（横幅/关于页共用）
+static const char *kDangoVer = "6.7";   // 统一版本号（横幅/关于页共用）
 #include <errno.h>
 
 #define TAG "DangoProbe"
@@ -366,8 +366,8 @@ bool refresh_inst_range(uintptr_t inst) {
 }
 
 // ===== 运行时自动探测相机（不依赖版本地址，适配 RTTI 被剥离的新版）=====
-static sigjmp_buf g_scan_jb;
-static volatile sig_atomic_t g_scan_active = 0;
+static thread_local sigjmp_buf g_scan_jb;
+static thread_local volatile sig_atomic_t g_scan_active = 0;
 static void scan_segv(int) {
   if (g_scan_active) siglongjmp(g_scan_jb, 1);
   signal(SIGSEGV, SIG_DFL);
@@ -2195,8 +2195,15 @@ static jobject nm_text(JNIEnv *env, jobject ctx, const char *s, float sizePx, ji
   if (!tv) { env->ExceptionClear(); return nullptr; }
   jmethodID ctor = env->GetMethodID(tv, "<init>", "(Landroid/content/Context;)V");
   jobject o = ctor ? env->NewObject(tv, ctor, ctx) : nullptr;
-  if (!o) { env->ExceptionClear(); return nullptr; }
-  env->CallVoidMethod(o, env->GetMethodID(tv, "setText", "(Ljava/lang/CharSequence;)V"), env->NewStringUTF(s));
+  if (!o) { env->ExceptionClear(); env->DeleteLocalRef(tv); return nullptr; }
+  jmethodID setT = env->GetMethodID(tv, "setText", "(Ljava/lang/CharSequence;)V");
+  if (setT) {
+    jstring js = env->NewStringUTF(s ? s : "");
+    if (js) {
+      env->CallVoidMethod(o, setT, js);
+      env->DeleteLocalRef(js);
+    }
+  }
   env->CallVoidMethod(o, env->GetMethodID(tv, "setTextSize", "(IF)V"), (jint)0 /*COMPLEX_UNIT_PX*/, sizePx);
   {
     jmethodID ifp = env->GetMethodID(tv, "setIncludeFontPadding", "(Z)V");
@@ -2205,6 +2212,7 @@ static jobject nm_text(JNIEnv *env, jobject ctx, const char *s, float sizePx, ji
   env->CallVoidMethod(o, env->GetMethodID(tv, "setTextColor", "(I)V"), color);
   env->CallVoidMethod(o, env->GetMethodID(tv, "setGravity", "(I)V"), 17);
   if (env->ExceptionCheck()) env->ExceptionClear();
+  env->DeleteLocalRef(tv);
   return o;
 }
 
@@ -2222,6 +2230,10 @@ static void nm_add_view(JNIEnv *env, jobject root, jobject child, int x, int y, 
   if (tm) env->SetIntField(lp, tm, y);
   if (add && child) env->CallVoidMethod(root, add, child, lp);
   if (env->ExceptionCheck()) env->ExceptionClear();
+  if (lp) env->DeleteLocalRef(lp);
+  if (vg) env->DeleteLocalRef(vg);
+  if (lpCls) env->DeleteLocalRef(lpCls);
+  if (mlp) env->DeleteLocalRef(mlp);
 }
 
 void tap_native(JNIEnv *env, jclass, jint id) {
@@ -2810,6 +2822,11 @@ void nm_close(JNIEnv *env) {
   }
   nm_qr_hide(env);
   nm_web_login_close(env);
+  if (env) {
+    if (g_nm_root) env->DeleteGlobalRef(g_nm_root);
+    if (g_nm_wm) env->DeleteGlobalRef(g_nm_wm);
+    if (g_nm_wmp) env->DeleteGlobalRef(g_nm_wmp);
+  }
   g_nm_root = nullptr; g_nm_wm = nullptr; g_nm_wmp = nullptr;
   flog("nmenu: closed");
 }
@@ -2819,9 +2836,16 @@ static void nm_set_text(JNIEnv *env, jobject tv, const char *s, jint color) {
   jclass tvCls = env->FindClass("android/widget/TextView");
   jmethodID setT = tvCls ? env->GetMethodID(tvCls, "setText", "(Ljava/lang/CharSequence;)V") : nullptr;
   jmethodID setC = tvCls ? env->GetMethodID(tvCls, "setTextColor", "(I)V") : nullptr;
-  if (setT) env->CallVoidMethod(tv, setT, env->NewStringUTF(s));
+  if (setT) {
+    jstring js = env->NewStringUTF(s ? s : "");
+    if (js) {
+      env->CallVoidMethod(tv, setT, js);
+      env->DeleteLocalRef(js);
+    }
+  }
   if (setC) env->CallVoidMethod(tv, setC, color);
   if (env->ExceptionCheck()) env->ExceptionClear();
+  if (tvCls) env->DeleteLocalRef(tvCls);
 }
 
 std::string jni_http_get(const std::string &url);
@@ -3013,6 +3037,9 @@ void nm_selfheal(JNIEnv *env) {
     if (rm) env->CallVoidMethod(g_nm_wm, rm, g_nm_root);
     if (env->ExceptionCheck()) env->ExceptionClear();
   }
+  if (g_nm_root) env->DeleteGlobalRef(g_nm_root);
+  if (g_nm_wm) env->DeleteGlobalRef(g_nm_wm);
+  if (g_nm_wmp) env->DeleteGlobalRef(g_nm_wmp);
   g_nm_root = nullptr; g_nm_wm = nullptr; g_nm_wmp = nullptr;
   { std::lock_guard<std::mutex> lk(g_nm_mu); g_nm_btns.clear(); }
 }
@@ -4722,22 +4749,25 @@ static long long identify_local_song_simple(const std::string &base, int dur,
 }
 
 static void identify_unknown_tracks_bg() {
-  std::thread([] {
+  // 先在当前线程做快照，后台线程不再直接读 g_local_tracks（重新扫描会清空它）
+  std::vector<std::pair<std::string, std::string>> snap;
+  for (auto &t : g_local_tracks) {
+    std::string base = t.first;
+    size_t d = base.rfind('.');
+    if (d != std::string::npos) base = base.substr(0, d);
+    if (!title_cache_get(base).empty()) continue;
+    snap.emplace_back(base, t.second);
+    if (snap.size() >= 40) break;
+  }
+  if (snap.empty()) return;
+  std::thread([snap] {
     static std::atomic<bool> busy{false};
     if (busy.exchange(true)) return;
     struct BusyGuard { std::atomic<bool> &b; ~BusyGuard() { b.store(false); } } bg{busy};
     if (!g_online_lyrics.load()) return;
     int done = 0;
-    std::vector<std::pair<std::string, std::string>> list;   // base, path
-    for (auto &t : g_local_tracks) {
-      std::string base = t.first;
-      size_t d = base.rfind('.');
-      if (d != std::string::npos) base = base.substr(0, d);
-      if (!title_cache_get(base).empty()) continue;
-      list.emplace_back(base, t.second);
-      if (list.size() >= 40) break;
-    }
-    for (auto &it : list) {
+    for (auto &it : snap) {
+      if (!g_online_lyrics.load()) break;
       std::string title;
       const long long id = identify_local_song_simple(it.first, local_audio_duration_ms(it.second), &title, nullptr);
       if (id > 0) { title_cache_put(it.first, title); ++done; }

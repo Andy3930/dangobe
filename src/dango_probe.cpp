@@ -30,7 +30,7 @@
 #include <csetjmp>
 #include <csignal>
 #include <unistd.h>
-static const char *kDangoVer = "7.15";   // 统一版本号（横幅/关于页共用）
+static const char *kDangoVer = "7.26";   // 统一版本号（横幅/关于页共用）
 #include <errno.h>
 
 #define TAG "DangoProbe"
@@ -419,18 +419,27 @@ bool read_camera(CameraSnapshot &cs) {
       return true;
     }
     static uint64_t last_scan_ms = 0;
+    static int scan_fail = 0;   // 连续扫描失败次数（指数退避）
     const uint64_t now = (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-    if (now - last_scan_ms < 2000) return false;   // 最多 2 秒扫一次，避免卡顿
+    int scan_interval = 2000;
+    {
+      const int shift = scan_fail < 3 ? scan_fail : 3;
+      scan_interval = 2000 << shift;   // 2s -> 4s -> 8s -> 16s
+      if (scan_interval > 15000) scan_interval = 15000;
+    }
+    if (now - last_scan_ms < (uint64_t)scan_interval) return false;
     last_scan_ms = now;
     uintptr_t got = 0;
     if (scan_find_camera(cs, &got)) {
       g_auto_proj.store(got);
       have_last = true; fail_cnt = 0; last_good = cs;
+      scan_fail = 0;
       flog("scan: camera found @0x%lx pos=(%.1f,%.1f,%.1f)", (long)got,
            cs.world[12], cs.world[13], cs.world[14]);
       return true;
     }
+    if (scan_fail < 8) ++scan_fail;
     return false;
   }
   uintptr_t inst = g_inst.load();
@@ -1028,6 +1037,7 @@ extern jfloat g_overlay_w;
 PreloaderTouchFn g_pl_touch_orig = nullptr;
 std::atomic<int> g_ptouch_down_x{-1}, g_ptouch_down_y{-1};
 std::atomic<bool> g_ball_dragging{false};
+std::atomic<bool> g_ball_moved{false};
 
 void toggle_menu();
 void nm_tap(JNIEnv *env, float x, float y);
@@ -1082,7 +1092,6 @@ extern jobject g_nm_root, g_nm_wm, g_nm_wmp;
 void nm_selfheal(JNIEnv *env);
 void nm_close(JNIEnv *env);
 std::atomic<bool> g_nm_native_touch{false};
-std::atomic<float> g_touch_dx{-156.0f};   // 触摸坐标 X 偏移校正（实测值）
 jobject g_tap_listener = nullptr;
 void tap_native(JNIEnv *env, jclass cls, jint id);
 void nm_tap(JNIEnv *env, float x, float y);
@@ -1094,6 +1103,47 @@ extern jobject g_overlay_container;
 extern bool g_overlay_system;
 extern jobject g_overlay_wm, g_overlay_wmp;
 extern bool g_overlay_use_wm;
+
+// 读取 View 在屏幕上的左上角坐标
+static bool read_view_screen_pos(JNIEnv *env, jobject view, float &sx, float &sy) {
+  sx = sy = 0;
+  if (!env || !view) return false;
+  jclass vc = env->FindClass("android/view/View");
+  jmethodID gl = vc ? env->GetMethodID(vc, "getLocationOnScreen", "([I)V") : nullptr;
+  if (!gl) { if (env->ExceptionCheck()) env->ExceptionClear(); return false; }
+  jintArray arr = env->NewIntArray(2);
+  if (!arr) { if (env->ExceptionCheck()) env->ExceptionClear(); return false; }
+  env->CallVoidMethod(view, gl, arr);
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  jint v[2] = {0, 0};
+  env->GetIntArrayRegion(arr, 0, 2, v);
+  env->DeleteLocalRef(arr);
+  sx = (float)v[0]; sy = (float)v[1];
+  return true;
+}
+
+// 窗口坐标原点在屏幕上的偏移（不同机型/挖孔/宽高比下不一样，不能用固定值）
+std::atomic<float> g_menu_off_x{0.0f}, g_menu_off_y{0.0f};
+std::atomic<float> g_ball_off_x{0.0f}, g_ball_off_y{0.0f};
+
+static void refresh_menu_offset(JNIEnv *env) {
+  float sx = 0, sy = 0;
+  if (read_view_screen_pos(env, g_nm_root, sx, sy)) {
+    const float ox = sx, oy = sy;
+    if (std::fabs(ox - g_menu_off_x.load()) > 0.5f || std::fabs(oy - g_menu_off_y.load()) > 0.5f) {
+      g_menu_off_x.store(ox); g_menu_off_y.store(oy);
+      flog("nmenu: window offset=(%.0f,%.0f)", ox, oy);
+    }
+  }
+}
+
+static void refresh_ball_offset(JNIEnv *env) {
+  float sx = 0, sy = 0;
+  if (!read_view_screen_pos(env, g_overlay_view, sx, sy)) return;
+  const float ox = sx - (g_ball_x.load() - g_overlay_w * 0.5f);
+  const float oy = sy - (g_ball_y.load() - g_overlay_w * 0.5f);
+  g_ball_off_x.store(ox); g_ball_off_y.store(oy);
+}
 
 bool pl_touch_detour(void *env, void *self, int action, int pointerId, float x, float y, int extra) {
   if (!g_overlay_ready.load()) {
@@ -1138,27 +1188,31 @@ bool pl_touch_detour(void *env, void *self, int action, int pointerId, float x, 
   // 原生悬浮窗菜单打开时：所有触摸由我们处理（完全挡住游戏）
   if (g_nm_on.load()) {
     const int masked = action & 0xff;
-    const float cx_touch = x + g_touch_dx.load();   // 校正后的触摸坐标
+    if (masked == 0) { refresh_menu_offset((JNIEnv *)env); refresh_ball_offset((JNIEnv *)env); }
+    const float mox = g_menu_off_x.load(), moy = g_menu_off_y.load();
+    const float cx_touch = x - mox;   // 屏幕坐标 -> 菜单窗口内坐标
+    const float cy_touch = y - moy;
     static std::atomic<int> nm_down_x3{0}, nm_down_y3{0}, nm_down_id{0};
     if (masked == 0) {
       nm_down_x3.store((int)cx_touch);
-      nm_down_y3.store((int)y);
-      const int did0 = nm_hit_test(cx_touch, y);
+      nm_down_y3.store((int)cy_touch);
+      const int did0 = nm_hit_test(cx_touch, cy_touch);
       nm_down_id.store(did0);
-      flog("touch down raw=(%.0f,%.0f) corrected=(%.0f,%.0f) -> id=%d", x, y, cx_touch, y, did0);
+      flog("touch down raw=(%.0f,%.0f) corrected=(%.0f,%.0f) -> id=%d", x, y, cx_touch, cy_touch, did0);
       return true;
     }
     if (masked == 1) {
       const float tapx = (float)nm_down_x3.load();
       const float tapy = (float)nm_down_y3.load();
       const int dx = (int)cx_touch - (int)tapx;
-      const int dy = (int)y - (int)tapy;
+      const int dy = (int)cy_touch - (int)tapy;
       const int did = nm_down_id.load();
       // 点球 → 关闭菜单（按下在球附近且几乎没移动）
       {
-        const float bx2 = g_ball_x.load(), by2 = g_ball_y.load();
-        const float rawx = tapx - g_touch_dx.load();
-        const float bdx = rawx - bx2, bdy = tapy - by2;
+        const float rawx = tapx + mox, rawy = tapy + moy;   // 按下时的屏幕坐标
+        const float bx2 = g_ball_x.load() + g_ball_off_x.load();
+        const float by2 = g_ball_y.load() + g_ball_off_y.load();
+        const float bdx = rawx - bx2, bdy = rawy - by2;
         const float br = g_overlay_w * 0.55f + 24.0f;
         if (bdx * bdx + bdy * bdy <= br * br && dx * dx + dy * dy < 40 * 40) {
           flog("nmenu: tap ball -> close");
@@ -1186,30 +1240,46 @@ bool pl_touch_detour(void *env, void *self, int action, int pointerId, float x, 
   const float ph = (float)(g_phys_h.load() > 0 ? g_phys_h.load() : (int)sh);
   float bx = g_ball_x.load(), by = g_ball_y.load();
   if (bx < 0 || by < 0) { bx = pw * 0.06f; by = ph * 0.10f; g_ball_x.store(bx); g_ball_y.store(by); }   // 默认左上角
-  const float r = g_overlay_w * 0.62f + 40.0f;   // 球点击范围（略大于球体）
+  if ((action & 0xff) == 0) refresh_ball_offset((JNIEnv *)env);
+  const float box = g_ball_off_x.load(), boy = g_ball_off_y.load();
+  const float bx_s = bx + box, by_s = by + boy;   // 球在屏幕上的中心
+  const float r = g_overlay_w * 0.55f + 20.0f;   // 球点击范围（仅略大于球体，避免点到球旁边也触发）
   const int masked = action & 0xff;
   if (pointerId == 0) {
     if (masked == 0) {
-      const float dx = x - bx, dy = y - by;
+      const float dx = x - bx_s, dy = y - by_s;
       if (n <= 12) flog("pltouch down: ball=(%.0f,%.0f) touch=(%.0f,%.0f) dist2=%.0f", bx, by, x, y, dx * dx + dy * dy);
       if (dx * dx + dy * dy <= r * r) {
         g_ball_dragging.store(true);
+        g_ball_moved.store(false);
         g_ptouch_down_x.store((int)x);
         g_ptouch_down_y.store((int)y);
+        g_ball_grab_dx = dx;   // 手指相对球屏幕中心的偏移（拖动时保持，球不会跳到手指上）
+        g_ball_grab_dy = dy;
         consumed = true;
       }
     } else if (masked == 2 && g_ball_dragging.load()) {
-      float nx = x, ny = y;
-      clamp_ball_to_screen(nx, ny);
+      const int mdx = (int)x - g_ptouch_down_x.load();
+      const int mdy = (int)y - g_ptouch_down_y.load();
+      if (!g_ball_moved.load() && mdx * mdx + mdy * mdy < 18 * 18) { consumed = true; return true; }  // 点按小抖动不算拖动
+      g_ball_moved.store(true);
+      // 手指屏幕坐标 → 球中心屏幕坐标（保持抓取偏移，限制在屏幕内）→ 窗口内坐标
+      const float half = g_overlay_w * 0.5f;
+      float sx = x - g_ball_grab_dx, sy = y - g_ball_grab_dy;
+      if (pw > 0) sx = std::fmax(half, std::fmin(pw - half, sx));
+      if (ph > 0) sy = std::fmax(half, std::fmin(ph - half, sy));
+      const float nx = sx - box, ny = sy - boy;
       g_ball_x.store(nx);
       g_ball_y.store(ny);
       overlay_move(nx, ny);
       consumed = true;
     } else if (masked == 1 && g_ball_dragging.load()) {
+      const bool moved = g_ball_moved.load();
       g_ball_dragging.store(false);
+      g_ball_moved.store(false);
       const int dx = (int)x - g_ptouch_down_x.load();
       const int dy = (int)y - g_ptouch_down_y.load();
-      if (dx * dx + dy * dy < 44 * 44) {
+      if (!moved && dx * dx + dy * dy < 44 * 44) {
         flog("ball: tap -> toggle menu");
         toggle_menu();   // 点击容差放宽
       }
@@ -1496,8 +1566,11 @@ long on_touch_jni(void *env, void *thiz, long a2, void *motion, int a4, int a5, 
     float cy = g_ball_y.load();
     const bool auto_pos = (cx < 0 || cy < 0);
     if (!auto_pos) {
+      if ((action & 0xff) == 0) refresh_ball_offset((JNIEnv *)env);
+      const float box = g_ball_off_x.load(), boy = g_ball_off_y.load();
+      const float sxc = cx + box, syc = cy + boy;   // 球在屏幕上的中心
       const int masked = action & 0xff;
-      const float dx = x - cx, dy = y - cy;
+      const float dx = x - sxc, dy = y - syc;
       const float dist2 = dx * dx + dy * dy;
       if (masked == 0 /*DOWN*/) {
         if (dist2 <= (g_ball_r + 28) * (g_ball_r + 28)) {
@@ -1512,10 +1585,13 @@ long on_touch_jni(void *env, void *thiz, long a2, void *motion, int a4, int a5, 
       } else if (masked == 2 /*MOVE*/) {
         if (g_ball_drag.load()) {
           {
-            float nx = x - g_ball_grab_dx, ny = y - g_ball_grab_dy;
-            clamp_ball_to_screen(nx, ny);
-            g_ball_x.store(nx);
-            g_ball_y.store(ny);
+            const float half = g_overlay_w * 0.5f;
+            float sx = x - g_ball_grab_dx, sy = y - g_ball_grab_dy;
+            const float pw2 = (float)g_phys_w.load(), ph2 = (float)g_phys_h.load();
+            if (pw2 > 0) sx = std::fmax(half, std::fmin(pw2 - half, sx));
+            if (ph2 > 0) sy = std::fmax(half, std::fmin(ph2 - half, sy));
+            g_ball_x.store(sx - box);
+            g_ball_y.store(sy - boy);
           }
           consumed = true;
         }
@@ -2044,7 +2120,7 @@ std::atomic<int> g_lyric_theme{0};   // 0青 1粉紫 2橙金 3青绿 4纯白 5�
 std::atomic<bool> g_show_trans{true};
 std::atomic<bool> g_show_spectrum{false};   // 频谱功能已移除
 std::atomic<bool> g_show_player{false};  // 歌卡已删除
-std::atomic<bool> g_show_cockpit{true};    // 驾驶舱歌词（屏幕侧边 2D）默认开
+std::atomic<bool> g_show_cockpit{false};   // 驾驶舱歌词（屏幕侧边 2D）默认关
 std::atomic<int> g_cockpit_scale{100};     // 驾驶舱歌词字号百分比
 std::atomic<bool> g_cockpit_left{false};   // 驾驶舱歌词位置：false=右侧 true=左侧
 std::atomic<bool> g_wrap_enabled{false};   // 长句自动换行
@@ -2300,8 +2376,8 @@ static void nm_multiline(JNIEnv *env, jobject tv) {
 }
 
 static const char *nm_style_name(int i) {
-  static const char *n[] = {"经典", "波浪", "呼吸", "弹跳", "扫光", "抖动", "Folia", "文闪"};
-  return (i >= 0 && i < 8) ? n[i] : "经典";
+  static const char *n[] = {"经典", "波浪", "呼吸", "弹跳", "扫光", "Folia", "文闪"};
+  return (i >= 0 && i < 7) ? n[i] : "经典";
 }
 static const char *nm_theme_name(int i) {
   static const char *n[] = {"青", "粉紫", "橙金", "青绿", "纯白", "彩虹"};
@@ -2556,7 +2632,7 @@ static void nm_build_content(JNIEnv *env, jobject root, int cx, int cy, int card
       jobject lbl1 = nm_text(env, g_overlay_activity, "歌词样式", 24, 0xFFB9B9B9);
       nm_add_view(env, root, lbl1, contentX, y, contentW, 30); y += 34;
       const int cw3 = (contentW - 3 * 14) / 4;
-      for (int i = 0; i < 8; ++i) {
+      for (int i = 0; i < 7; ++i) {
         const int col = i % 4, row = i / 4;
         nm_button(env, root, g_overlay_activity, 10 + i, contentX + (cw3 + 14) * col,
                   y + row * 72, cw3, 66, nm_style_name(i), 24);
@@ -3019,7 +3095,7 @@ void nm_update(JNIEnv *env) {
       case 134: snprintf(buf, sizeof(buf), "驾驶舱字号 %d%%", g_cockpit_scale.load()); nm_set_text(env, b.tvGlobal, buf, col); break;
       case 136: nm_set_text(env, b.tvGlobal, g_cockpit_left.load() ? "驾驶舱位置：左" : "驾驶舱位置：右", col); break;
       default:
-        if (b.id >= 10 && b.id <= 17) nm_set_text(env, b.tvGlobal, nm_style_name(b.id - 10), (g_lyric_style.load() == b.id - 10) ? 0xFF7FE7FF : 0xFFEDEDED);
+        if (b.id >= 10 && b.id <= 16) nm_set_text(env, b.tvGlobal, nm_style_name(b.id - 10), (g_lyric_style.load() == b.id - 10) ? 0xFF7FE7FF : 0xFFEDEDED);
         else if (b.id >= 20 && b.id <= 25) nm_set_text(env, b.tvGlobal, nm_theme_name(b.id - 20), (g_lyric_theme.load() == b.id - 20) ? 0xFF7FE7FF : 0xFFEDEDED);
         break;
     }
@@ -3114,6 +3190,16 @@ void nm_tap(JNIEnv *env, float x, float y) {
         if (std::remove(p2.c_str()) == 0) {
           flog("local: deleted %s", p2.c_str());
           scan_local_music();
+          {
+            const int cur0 = g_local_cur.load();
+            if (cur0 >= 0) {
+              if (idx < cur0) g_local_cur.store(cur0 - 1);
+              else if (idx == cur0) {
+                const int ns = (int)g_local_tracks.size();
+                g_local_cur.store(ns > 0 ? std::min(idx, ns - 1) : -1);
+              }
+            }
+          }
           while (g_local_page > 0 && g_local_page * 10 >= (int)g_local_tracks.size()) --g_local_page;
         } else {
           flog("local: delete failed %s", p2.c_str());
@@ -3274,7 +3360,7 @@ void nm_tap(JNIEnv *env, float x, float y) {
       break;
     }
     default:
-      if (hit >= 10 && hit <= 17) {
+      if (hit >= 10 && hit <= 16) {
         g_lyric_style.store(hit - 10);
         g_preview_until.store(0);
       } else if (hit >= 20 && hit <= 26) {
@@ -4014,14 +4100,17 @@ void audio_thread_once() {
     return;
   }
   jmethodID getPos = env->GetMethodID(cls, "getCurrentPosition", "()I");
+  jmethodID isPlayingM = env->GetMethodID(cls, "isPlaying", "()Z");
   jmethodID getDur = env->GetMethodID(cls, "getDuration", "()I");
   jmethodID mPause = env->GetMethodID(cls, "pause", "()V");
   jmethodID mStart = env->GetMethodID(cls, "start", "()V");
   g_dur_ms.store(env->CallIntMethod(mp, getDur));
   g_audio_started.store(true);
   flog("audio: playing %s dur=%d ms", path.c_str(), g_dur_ms.load());
+  int not_playing = 0, stalled = 0, last_p2 = -1, grace = 0;
   while (g_running.load(std::memory_order_relaxed)) {
     const int cmd = g_audio_cmd.exchange(0);
+    if (cmd != 0) grace = 6;   // 暂停/恢复后给 720ms 宽限
     if (cmd == 1) {
       env->CallVoidMethod(mp, mPause);
       g_paused.store(true);
@@ -4033,6 +4122,7 @@ void audio_thread_once() {
     }
     int sk = g_seek_req.exchange(-1);
     if (sk >= 0) {
+      grace = 6;
       env->CallVoidMethod(mp, env->GetMethodID(cls, "seekTo", "(I)V"), sk);
       if (env->ExceptionCheck()) env->ExceptionClear();
     }
@@ -4047,8 +4137,28 @@ void audio_thread_once() {
     const int p2 = env->CallIntMethod(mp, getPos);
     g_pos_ms.store(p2);
     const int dur2 = g_dur_ms.load();
-    if (dur2 > 0 && p2 >= dur2 - 250 && !g_paused.load()) {
-      flog("audio: finished (%d/%d)", p2, dur2);
+    bool finished = false;
+    if (grace > 0) --grace;
+    if (!g_paused.load()) {
+      // 1) 位置到达结尾附近
+      if (dur2 > 0 && p2 >= dur2 - 250) finished = true;
+      // 2) MediaPlayer 已停止播放（某些文件实际比报告的时长短，位置永远到不了 dur-250）
+      if (!finished && isPlayingM && grace <= 0) {
+        const bool playingNow = (env->CallBooleanMethod(mp, isPlayingM) == JNI_TRUE);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        if (!playingNow) { ++not_playing; if (not_playing >= 3 && p2 > 0) finished = true; }
+        else not_playing = 0;
+      }
+      // 3) 位置长时间不动（保险）
+      if (!finished && grace <= 0) {
+        if (p2 == last_p2) { ++stalled; if (stalled >= 12) finished = true; }
+        else { stalled = 0; last_p2 = p2; }
+      }
+    } else {
+      not_playing = 0; stalled = 0; last_p2 = p2;
+    }
+    if (finished) {
+      flog("audio: finished (%d/%d, isPlaying=%d)", p2, dur2, not_playing);
       g_audio_finished.store(true);
       break;
     }
@@ -5510,15 +5620,11 @@ void draw_loop() {
   int invalid_since = 0;
   bool in_world_local = false;
   std::srand((unsigned)std::chrono::steady_clock::now().time_since_epoch().count());
+  auto next_frame = std::chrono::steady_clock::now();
   while (g_running.load(std::memory_order_relaxed)) {
     if (!g_module_id.empty()) {
       auto s = pl::modmenu::getHudSurfaceSize();
       std::vector<pl::modmenu::DrawCommand> cmds;
-      if (s.width > 0) {
-        CameraSnapshot cs{};
-        const int now_ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-        const float now_s = now_ms / 1000.0f;
         {
           extern std::atomic<bool> g_audio_thread_alive;
           if (g_audio_finished.load() && !g_audio_thread_alive.load()) {
@@ -5545,6 +5651,11 @@ void draw_loop() {
             }
           }
         }
+      if (s.width > 0) {
+        CameraSnapshot cs{};
+        const int now_ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        const float now_s = now_ms / 1000.0f;
         static int last_serial = 0;
         const int serial_now = g_song_serial.load();
         if (serial_now != last_serial) {
@@ -5926,17 +6037,15 @@ void draw_loop() {
                       rgb = (((uint32_t)(r*255)) << 16) | (((uint32_t)(g*255)) << 8) | (uint32_t)(b*255);
                     }
                     if (style == 1) {
-                      // 波浪：明显上下波动 + 轻微左右摆动
-                      if (!allow_highlight || sung) {
-                        const float ph = now_s * 3.4f + idxc * 0.75f;
-                        gy2 += std::sin(ph) * glyph * 0.30f;
-                        gx2 += std::sin(ph * 0.5f) * glyph * 0.05f;
-                        glyph2 *= 1.0f + 0.05f * std::sin(ph + 1.2f);
-                      }
+                      // 波浪：整行连续波动（不再只让已唱的字动，避免唱到时突然开始晃）
+                      const float ph = now_s * 3.0f + idxc * 0.75f;
+                      gy2 += std::sin(ph) * glyph * 0.14f;
+                      gx2 += std::sin(ph * 0.5f) * glyph * 0.02f;
+                      glyph2 *= 1.0f + 0.025f * std::sin(ph + 1.2f);
                     } else if (style == 2) {
                       // 呼吸：整行缩放 + 明暗 + 辉光一起呼吸
                       const float br = 0.5f + 0.5f * std::sin(now_s * 1.6f);
-                      const float breath = 1.0f + 0.18f * (br - 0.5f) * 2.0f;
+                      const float breath = 1.0f + 0.12f * (br - 0.5f) * 2.0f;
                       const float bgx = gx2, bgy = gy2;
                       glyph2 *= breath;
                       gx2 = bgx - (glyph2 - glyph) * chd.w * 0.5f;
@@ -5957,31 +6066,33 @@ void draw_loop() {
                         }
                       }
                     } else if (style == 4) {
-                      // 扫光：一道亮白扫过，扫到处明显提亮 + 辉光
+                      // 扫光：柔和的白光带从左到右扫过（宽光带 + 平滑衰减，幅度收敛）
                       if (allow_highlight) {
-                        const float k3 = cpAt(idxc);
-                        const int r0 = 0xF2, g0 = 0xF2, b0 = 0xF2;
-                        const int r1 = 0x6F, g1 = 0xE7, b1 = 0xFF;
-                        const uint32_t rr = (uint32_t)(r0 + (r1 - r0) * k3);
-                        const uint32_t gg = (uint32_t)(g0 + (g1 - g0) * k3);
-                        const uint32_t bb = (uint32_t)(b0 + (b1 - b0) * k3);
-                        rgb = (rr << 16) | (gg << 8) | bb;
-                        const float sweep = std::sin(now_s * 2.2f) * 0.5f + 0.5f;   // 扫描位置 0..1
-                        const float dist = std::fabs((float)idxc / std::fmax(1.0f, (float)nchars) - sweep);
-                        if (dist < 0.22f) {
-                          const float inten = 1.0f - dist / 0.22f;
-                          a_glow1b = (uint32_t)(af / 3 * (0.3f + inten));
-                          a_glow2b = (uint32_t)(af / 2 * (0.3f + inten));
+                        const float sweep = fmodf(now_s * 0.32f, 1.0f);   // 约 3.1 秒扫一遍
+                        const float d = std::fabs(((float)idxc + 0.5f) / std::fmax(1.0f, (float)nchars) - sweep);
+                        const float band = 0.24f;
+                        if (d < band) {
+                          const float t = 1.0f - d / band;
+                          const float inten = t * t;   // 平滑衰减
+                          const int rr = (int)((rgb >> 16) & 0xFF), gg = (int)((rgb >> 8) & 0xFF), bb = (int)(rgb & 0xFF);
+                          const int wk = (int)(inten * 150.0f);
+                          const int r2 = std::min(255, rr + wk), g2 = std::min(255, gg + wk), b2 = std::min(255, bb + wk);
+                          rgb = ((uint32_t)r2 << 16) | ((uint32_t)g2 << 8) | (uint32_t)b2;
+                          const float pop = 1.0f + 0.10f * inten;
+                          gx2 -= (glyph2 * (pop - 1.0f)) * chd.w * 0.5f;
+                          gy2 -= (glyph2 * (pop - 1.0f)) * 0.5f;
+                          glyph2 *= pop;
+                          a_glow1b = (uint32_t)(af / 3 * (0.35f + inten));
+                          a_glow2b = (uint32_t)(af / 3 * (0.25f + 0.8f * inten));
                           glow_rgb = 0xFFFFFFu;
-                          glyph2 *= 1.0f + 0.12f * inten;
                         }
                       }
-                    } else if (style == 6) {
-                      // Folia：沿字亮度渐变 + 柔和前缘 + 纵向淡出 + 额外辉光
+                    } else if (style == 5) {
+                      // Folia：整行向右上微微扬起 + 由亮到暗的渐变 + 柔和前缘 + 柔光
                       const float along = (nchars > 1) ? (float)idxc / (float)(nchars - 1) : 0.0f;
-                      float bright;
-                      if (along < 0.68f) bright = 1.0f - 0.08f * (along / 0.68f);
-                      else bright = 0.92f - 0.20f * ((along - 0.68f) / 0.32f);
+                      gy2 -= glyph * 0.16f * along;
+                      gx2 -= glyph * 0.04f * along;
+                      float bright = 1.0f - 0.42f * along;
                       if (allow_highlight) {
                         const float local6 = cpAt(idxc);
                         // 已唱前沿柔和变暗（模拟 uSoftness 前缘）
@@ -6002,30 +6113,13 @@ void draw_loop() {
                         if (vf < 1.0f) glyph2 *= 1.0f;   // 尺寸不变
                         if (vf < 1.0f) { a_glow1b = (uint32_t)(a_glow1b * vf); }
                       }
-                      a_glow1b = (uint32_t)((float)af * 0.30f);
-                      a_glow2b = (uint32_t)((float)af * 0.18f);
+                      a_glow1b = (uint32_t)((float)af * 0.20f);
+                      a_glow2b = (uint32_t)((float)af * 0.12f);
                       glow_rgb = th_glow;
-                    } else if (style == 5) {
-                      // 抖动：随机位移 + 大小抖动 + 泛光
-                      const float frame = floorf(now_s * 8.0f);
-                      auto hrand = [](float a2, float b2, float c2) {
-                        uint32_t x = (uint32_t)(a2 * 374761393.0f) ^ (uint32_t)(b2 * 668265263.0f) ^ (uint32_t)(c2 * 2147483647.0f);
-                        x = (x ^ (x >> 13)) * 1274126177u;
-                        return (float)((x ^ (x >> 16)) & 0xFFFF) / 65535.0f * 2.0f - 1.0f;
-                      };
-                      const float rx = hrand(frame, (float)idxc, slot.phase);
-                      const float ry = hrand(frame + 0.37f, (float)idxc * 1.7f, slot.phase);
-                      const float rs = hrand(frame + 0.71f, (float)idxc * 2.3f, slot.phase);
-                      if (!allow_highlight || sung) {
-                        gx2 += rx * glyph * 0.32f;
-                        gy2 += ry * glyph * 0.32f;
-                        glyph2 *= (1.0f + rs * 0.18f);
-                        if (frame != 0.0f) { a_glow1b = af / 4; a_glow2b = af / 3; }
-                      }
                     }
                     bool flash_hide = false;
                     uint32_t afF = af;
-                    if (style == 7) {
+                    if (style == 6) {
                       if (allow_highlight) {
                         const float ageMs = charAge(idxc);
                         if (ageMs < 0.0f) {
@@ -6061,7 +6155,7 @@ void draw_loop() {
                                           ((afF / 6) << 24) | glow_rgb));
                     }
                     uint32_t af2 = afF;
-                    if (style == 6) {
+                    if (style == 5) {
                       const float vf = std::fmin(1.0f, std::fmin(sy / (s.height * 0.18f),
                                                                 (s.height - sy) / (s.height * 0.18f)));
                       af2 = (uint32_t)((float)af * std::fmax(0.0f, std::fmin(1.0f, vf)));
@@ -6222,6 +6316,16 @@ void draw_loop() {
             if (span < 1) span = 1;
             cfrac = std::fmax(0.0f, std::fmin(1.0f, (float)(cpos - curStartMs) / (float)span));
           }
+          // 逐字时间（与 3D 歌词相同的数据源）：句内相对时间
+          int cyrcOff = -1, cyrcCnt = 0, cyrcLineStart = 0;
+          if (g_yrc_ready.load() == 1) {
+            int bestDiff = 1000000;
+            for (int li = 0; li < g_yrc_lineCnt; ++li) {
+              const int dd2 = std::abs(g_yrc_li[li].lineStart - curStartMs);
+              if (dd2 < bestDiff) { bestDiff = dd2; cyrcOff = g_yrc_li[li].off; cyrcCnt = g_yrc_li[li].cnt; cyrcLineStart = g_yrc_li[li].lineStart; }
+            }
+            if (bestDiff > 2500) { cyrcOff = -1; cyrcCnt = 0; }
+          }
           const float cscale = std::fmax(0.3f, (float)g_cockpit_scale.load() / 100.0f);
           const float curSize = 42.0f * cscale;
           const float othSize = 27.0f * cscale;
@@ -6233,12 +6337,25 @@ void draw_loop() {
           const float centerY = s.height * 0.46f;
           const float cNowSec = (float)((std::chrono::duration_cast<std::chrono::milliseconds>(
               std::chrono::steady_clock::now().time_since_epoch()).count() % 1000000) / 1000.0);
+          // 换句平滑上滚：新句从下方滑上来，旧句滑上去，约 0.32s
+          static long long scroll_key = -1;
+          static long long scroll_t0 = 0;
+          const long long cnow_ms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now().time_since_epoch()).count();
+          if (scroll_key != (long long)curStartMs) {
+            if (scroll_key != -1) scroll_t0 = cnow_ms;
+            scroll_key = (long long)curStartMs;
+          }
+          float scrollT = 1.0f;
+          if (scroll_t0 > 0) scrollT = std::fmin(1.0f, (float)(cnow_ms - scroll_t0) / 320.0f);
+          const float ease = scrollT * scrollT * (3.0f - 2.0f * scrollT);
+          const float scroll = 1.0f - ease;
           struct CCh { const char *p; int len; float w; };
           for (auto &cl : win) {
             const bool isCur = (cl.off == 0);
-            const float size = isCur ? curSize : othSize;
-            const float alpha = isCur ? 1.0f : (std::abs(cl.off) == 1 ? 0.50f : 0.26f);
-            float y = centerY + (float)cl.off * rowH - size * 0.5f;
+            const float size = isCur ? (othSize + (curSize - othSize) * (1.0f - scroll)) : othSize;
+            const float alpha = isCur ? (0.45f + 0.55f * (1.0f - scroll)) : (std::abs(cl.off) == 1 ? 0.50f : 0.26f);
+            float y = centerY + ((float)cl.off + scroll) * rowH - size * 0.5f;
             if (!isCur) y -= 0.0f;
             std::vector<CCh> chs;
             float total = 0.0f;
@@ -6259,12 +6376,22 @@ void draw_loop() {
               if (px < s.width - maxW) px = s.width - maxW;   // 防止过长溢出到屏幕左半
             }
             const int nch = (int)chs.size();
+            auto cCharK = [&](int cidx) -> float {
+              if (cyrcOff >= 0 && cidx >= 0 && cidx < cyrcCnt && cyrcOff + cidx < kMaxYrcChars) {
+                const float relPos = (float)(cpos - curStartMs) + 30.0f;
+                const float stRel = (float)(g_yrc_cs[cyrcOff + cidx] - cyrcLineStart);
+                const float du2 = std::fmax(1.0f, (float)g_yrc_cd[cyrcOff + cidx]);
+                if (relPos + 400.0f < stRel) return 0.0f;
+                return std::fmax(0.0f, std::fmin(1.0f, (relPos - stRel) / du2));
+              }
+              return std::fmax(0.0f, std::fmin(1.0f, cfrac * (float)nch - (float)cidx));
+            };
             int i = 0;
             for (auto &cc : chs) {
               std::string_view ch(cc.p, (size_t)cc.len);
               uint32_t col = cUng;
               if (isCur && !inGap) {
-                const float k = std::fmax(0.0f, std::fmin(1.0f, cfrac * (float)nch - (float)i));
+                const float k = cCharK(i);
                 if (cRainbow) {
                   const float hue = fmodf(cNowSec * 0.28f + (float)i * 0.045f, 1.0f);
                   const float h6 = hue * 6.0f;
@@ -6321,7 +6448,7 @@ void draw_loop() {
               }
               if (!tooLong) {
                 float tpx = cLeft ? cEdge : (cEdge - tw * trSize);
-                const float ty = centerY + size * 0.5f + 4.0f;
+                const float ty = centerY + scroll * rowH + size * 0.5f + 4.0f;
                 for (auto &tc : tchs) {
                   std::string_view ch(tc.p, (size_t)tc.len);
                   const uint8_t ta = 0xCC;
@@ -6337,7 +6464,12 @@ void draw_loop() {
       pl::modmenu::submitDrawCommands(g_module_id, std::span<const pl::modmenu::DrawCommand>(cmds));
     }
     ++n;
-    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    next_frame += std::chrono::milliseconds(16);
+    {
+      const auto now_tp = std::chrono::steady_clock::now();
+      if (next_frame > now_tp) std::this_thread::sleep_until(next_frame);
+      else if (now_tp - next_frame > std::chrono::milliseconds(200)) next_frame = now_tp;
+    }
   }
 }
 

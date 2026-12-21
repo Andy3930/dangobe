@@ -30,7 +30,8 @@
 #include <csetjmp>
 #include <csignal>
 #include <unistd.h>
-static const char *kDangoVer = "7.26";   // 统一版本号（横幅/关于页共用）
+#include <sys/system_properties.h>
+static const char *kDangoVer = "7.33";   // 统一版本号（横幅/关于页共用）
 #include <errno.h>
 
 #define TAG "DangoProbe"
@@ -179,14 +180,36 @@ void putString(unsigned char *dst, std::string_view s) {
 }
 
 bool setup_paths() {
-  const char *dirs[] = {
-      "/sdcard/Android/media/org.levimc.launcher/minecraft/com.mojang.minecraftpe/mods/DangoProbe/data",
-      "/storage/emulated/0/Android/media/org.levimc.launcher/minecraft/com.mojang.minecraftpe/mods/DangoProbe/data",
-  };
-  for (const char *d : dirs) {
+  // 正常情况 on_load 会用 dladdr 的 native_mods/<实例>/ 路径自动识别当前实例。
+  // 如果那条路识别不到（启动器路径变了），这里兜底：扫描所有实例，选 mods/DangoProbe
+  // 里 libdangoprobe.so 最新的那个实例（刚被启动器装/启动的实例 mtime 最新）。
+  const std::string base = "/sdcard/Android/media/org.levimc.launcher/minecraft";
+  std::string best;
+  long long best_t = -1;
+  if (DIR *rd = opendir(base.c_str())) {
+    while (struct dirent *e = readdir(rd)) {
+      const std::string name = e->d_name;
+      if (name == "." || name == ".." || name[0] == '.' || name == "_shared") continue;
+      const std::string moddir = base + "/" + name + "/mods/DangoProbe";
+      struct stat st{};
+      if (stat(moddir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+      const std::string so = moddir + "/libdangoprobe.so";
+      struct stat st2{};
+      if (stat(so.c_str(), &st2) != 0) continue;
+      const long long t = (long long)st2.st_mtime;
+      if (t > best_t) { best_t = t; best = name; }
+    }
+    closedir(rd);
+  }
+  std::vector<std::string> dirs;
+  if (!best.empty()) dirs.push_back(base + "/" + best + "/mods/DangoProbe/data");
+  dirs.push_back(base + "/com.mojang.minecraftpe/mods/DangoProbe/data");
+  const std::string inst = best.empty() ? std::string("com.mojang.minecraftpe") : best;
+  dirs.push_back("/storage/emulated/0/Android/media/org.levimc.launcher/minecraft/" + inst + "/mods/DangoProbe/data");
+  for (auto &d : dirs) {
     std::error_code ec;
     std::filesystem::create_directories(d, ec);
-    std::string p = std::string(d) + "/probe.log";
+    std::string p = d + "/probe.log";
     FILE *f = fopen(p.c_str(), "a");
     if (f) { fclose(f); g_log_path = p; g_data_dir = d; return true; }
   }
@@ -324,6 +347,7 @@ static void scan_install_guard() {
 static inline bool fin(float v) { return std::isfinite(v) && std::fabs(v) < 1e9f; }
 // 校验 3x3 旋转（按 4 字节步长取 V[0],V[4],V[8] 为一行的排布）
 static bool rot_ok(const float *m) {
+  for (int i = 0; i < 11; ++i) if (!fin(m[i])) return false;
   const float r0[3] = {m[0], m[4], m[8]};
   const float r1[3] = {m[1], m[5], m[9]};
   const float r2[3] = {m[2], m[6], m[10]};
@@ -335,6 +359,7 @@ static bool rot_ok(const float *m) {
   return true;
 }
 static bool proj_ok(const float *p) {
+  for (int i = 0; i < 16; ++i) if (!std::isfinite(p[i]) || std::fabs(p[i]) > 1e4f) return false;
   if (!fin(p[0]) || !fin(p[5]) || !fin(p[10]) || !fin(p[14])) return false;
   if (std::fabs(p[11] + 1.0f) > 0.15f || std::fabs(p[15]) > 0.05f) return false;
   if (p[0] < 0.05f || p[0] > 20.0f || p[5] < 0.05f || p[5] > 20.0f) return false;
@@ -347,12 +372,26 @@ static bool scan_find_camera(CameraSnapshot &out, uintptr_t *proj_addr_out) {
   if (!mf) return false;
   char line[512];
   bool found = false;
+  static int scan_try = 0;
+  const int try_no = ++scan_try;
+  if (try_no <= 3) flog("scan: attempt #%d", try_no);
   while (!found && fgets(line, sizeof(line), mf)) {
     uintptr_t lo = 0, hi2 = 0;
     char perms[8] = {0};
-    if (sscanf(line, "%lx-%lx %7s", &lo, &hi2, perms) != 3) continue;
+    char pathbuf[256] = {0};
+    unsigned long off2 = 0, devmaj = 0, devmin = 0, ino = 0;
+    const int gotn = sscanf(line, "%lx-%lx %7s %lx %lx:%lx %lu %255s",
+                            &lo, &hi2, perms, &off2, &devmaj, &devmin, &ino, pathbuf);
+    if (gotn < 3) continue;
     if (perms[0] != 'r' || perms[1] != 'w') continue;         // 只扫可写区
     if (hi2 - lo < 4096) continue;
+    if (hi2 - lo > (uintptr_t)2 * 1024 * 1024 * 1024) continue;   // 跳过 >2GB 的可写映射
+    // 只扫匿名/堆内存；跳过文件/设备映射（如 GPU、图形驱动），避免读到特殊映射
+    if (gotn >= 8 && pathbuf[0]) {
+      const char *pp = pathbuf;
+      while (*pp == ' ') ++pp;
+      if (strncmp(pp, "[anon", 5) != 0 && strncmp(pp, "[heap]", 6) != 0) continue;
+    }
     if (g_scan_active) continue;
     g_scan_active = 1;
     if (sigsetjmp(g_scan_jb, 1) == 0) {
@@ -381,6 +420,7 @@ static bool scan_find_camera(CameraSnapshot &out, uintptr_t *proj_addr_out) {
     g_scan_active = 0;
   }
   fclose(mf);
+  if (!found && try_no <= 3) flog("scan: no camera (attempt #%d)", try_no);
   return found;
 }
 
@@ -1001,6 +1041,9 @@ int g_local_page = 0;
 std::atomic<bool> g_local_delete_mode{false};
 std::atomic<int> g_local_cur{-1};   // 当前本地曲目索引（-1 = 在线）
 std::atomic<int> g_local_pending{ -1 };
+// 共享音乐目录（所有实例共用，实例外）：优先 Android/media 下，其次 Download
+std::string g_shared_music;
+void resolve_shared_music_dir();
 void query_display_size(JNIEnv *env);
 
 using AMGetActionFn = int (*)(void *, void *);
@@ -1927,7 +1970,20 @@ jobject find_live_activity(JNIEnv *env) {
   return nullptr;
 }
 
+// 小米/红米/HyperOS：系统悬浮窗（TYPE_APPLICATION_OVERLAY）addView 能成功但会被系统隐藏（球看不到），
+// 直接改用挂在 Activity 上的 fallback 窗口。也支持在 data 目录放 prefer_fallback_overlay 文件强制走 fallback。
+static bool prefer_fallback_overlay() {
+  const std::string marker = g_data_dir + "/prefer_fallback_overlay";
+  if (access(marker.c_str(), F_OK) == 0) return true;
+  char v[PROP_VALUE_MAX] = {0};
+  if (__system_property_get("ro.miui.ui.version.name", v) > 0) return true;
+  if (__system_property_get("ro.mi.os.version.name", v) > 0) return true;
+  return false;
+}
+
 void overlay_create(JNIEnv *env) {
+  static std::mutex s_create_mu;
+  std::lock_guard<std::mutex> lk(s_create_mu);
   if (g_overlay_view || !env) return;
   JNIEnv *e = env;
   auto fail = [&](const char *why) { flog("overlay: fail %s", why); if (e->ExceptionCheck()) e->ExceptionClear(); };
@@ -1990,7 +2046,10 @@ void overlay_create(JNIEnv *env) {
   float bx = g_ball_x.load(), by = g_ball_y.load();
   if (bx < 0 || by < 0) { bx = pw * 0.06f; by = ph * 0.10f; g_ball_x.store(bx); g_ball_y.store(by); }   // 默认左上角
   // 优先：系统级悬浮窗（TYPE_APPLICATION_OVERLAY=2038，不需要 Activity token，进出世界不消失）
-  {
+  // 小米/红米/HyperOS 上系统悬浮窗会被隐藏，直接走 Activity 附着的 fallback 窗口
+  const bool use_sys_overlay = !prefer_fallback_overlay();
+  if (!use_sys_overlay) flog("overlay: MIUI/HyperOS detected -> fallback window");
+  if (use_sys_overlay) {
     jclass wmpClsS = e->FindClass("android/view/WindowManager$LayoutParams");
     jmethodID wmpCtorS = wmpClsS ? e->GetMethodID(wmpClsS, "<init>", "(IIIII)V") : nullptr;
     jobject wmpS = wmpCtorS ? e->NewObject(wmpClsS, wmpCtorS, (jint)g_overlay_w, (jint)g_overlay_w,
@@ -2078,7 +2137,7 @@ void overlay_recreate_for(JNIEnv *env, jobject activity) {
     jclass wmCls = env->FindClass("android/view/WindowManager");
     jmethodID rm = wmCls ? env->GetMethodID(wmCls, "removeView", "(Landroid/view/View;)V") : nullptr;
     if (rm) env->CallVoidMethod(g_overlay_wm, rm, g_overlay_view);
-    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (env->ExceptionCheck()) { env->ExceptionClear(); flog("overlay: removeView failed on recreate"); }
   }
   g_overlay_view = nullptr; g_overlay_wm = nullptr; g_overlay_wmp = nullptr;
   g_overlay_container = nullptr;
@@ -2725,7 +2784,7 @@ static void nm_build_content(JNIEnv *env, jobject root, int cx, int cy, int card
     if (g_local_tracks.empty()) { auto_import_music(); extract_zips_in_music_dir(); scan_local_music(); }
     {
       char lblbuf[128];
-      snprintf(lblbuf, sizeof(lblbuf), "共 %zu 首 · 第 %d 页（data/music）",
+      snprintf(lblbuf, sizeof(lblbuf), "共 %zu 首 · 第 %d 页（共享目录+data/music）",
                g_local_tracks.size(), g_local_page + 1);
       jobject lbl = nm_text(env, g_overlay_activity, lblbuf, 24, 0xFFB9B9B9);
       nm_add_view(env, root, lbl, contentX, y, contentW, 44); y += 52;
@@ -3268,7 +3327,8 @@ void nm_tap(JNIEnv *env, float x, float y) {
       JNIEnv *e2 = nullptr;
       if (g_vm) g_vm->GetEnv((void **)&e2, JNI_VERSION_1_6);
       if (e2 && g_overlay_activity) {
-        const std::string path = g_data_dir + "/music";
+        resolve_shared_music_dir();
+        const std::string path = g_shared_music.empty() ? (g_data_dir + "/music") : g_shared_music;
         jclass ctxCls = e2->FindClass("android/content/Context");
         jmethodID getSvc = ctxCls ? e2->GetMethodID(ctxCls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;") : nullptr;
         jstring svcName = e2->NewStringUTF("clipboard");
@@ -4616,13 +4676,64 @@ static void extract_zips_in_music_dir() {
   }
 }
 
+static int count_audio_in_dir(const char *d) {
+  DIR *dp = opendir(d);
+  if (!dp) return -1;
+  int n = 0;
+  while (struct dirent *de = readdir(dp)) {
+    if (de->d_name[0] == '.') continue;
+    std::string low = de->d_name;
+    for (auto &c : low) c = (char)tolower((unsigned char)c);
+    if (low.size() > 4 && (low.compare(low.size()-4,4,".mp3")==0 || low.compare(low.size()-4,4,".ncm")==0 ||
+        low.compare(low.size()-4,4,".m4a")==0 || low.compare(low.size()-4,4,".ogg")==0)) ++n;
+    else if (low.size() > 5 && low.compare(low.size()-5,5,".flac")==0) ++n;
+  }
+  closedir(dp);
+  return n;
+}
+
+void resolve_shared_music_dir() {
+  static bool checked = false;
+  static std::string resolved;
+  if (checked) { g_shared_music = resolved; return; }
+  checked = true;
+  const char *cands[] = {
+      "/sdcard/Android/media/org.levimc.launcher/minecraft/DangoMusic",
+  };
+  std::string first_usable;
+  std::string best;
+  int best_n = 0;
+  for (const char *d : cands) {
+    std::error_code ec;
+    std::filesystem::create_directories(d, ec);
+    const int n = count_audio_in_dir(d);
+    if (n < 0) continue;
+    if (first_usable.empty()) first_usable = d;
+    if (n > best_n) { best_n = n; best = d; }
+    flog("local: shared candidate %s -> %d audio, opendir ok", d, n);
+  }
+  resolved = !best.empty() ? best : first_usable;
+  g_shared_music = resolved;
+  if (!resolved.empty()) flog("local: shared music dir = %s (%d audio)", resolved.c_str(), best_n);
+  else flog("local: no shared music dir (use data/music)");
+}
+
 static void scan_local_music() {
   g_local_tracks.clear();
-  char ownDir[512];
-  snprintf(ownDir, sizeof(ownDir), "%s/music", g_data_dir.c_str());
-  // 只扫描本实例自己的音乐目录（避免混入其他实例/下载目录的歌）
-  const char *dirs[1] = {ownDir};
-  for (const char *d : dirs) {
+  resolve_shared_music_dir();
+  const std::string ownDir = g_data_dir + "/music";
+  // 扫描共享音乐目录（实例外，所有实例共用）+ 本实例自己的 data/music（同名去重）
+  resolve_shared_music_dir();
+  std::vector<std::string> dirs;
+  {
+    const char *sc[] = {
+        "/sdcard/Android/media/org.levimc.launcher/minecraft/DangoMusic",
+    };
+    for (const char *c : sc) { if (count_audio_in_dir(c) >= 0) dirs.push_back(c); }
+  }
+  dirs.push_back(ownDir);
+  for (const auto &ds : dirs) {
+    const char *d = ds.c_str();
     { if (g_local_tracks.size() >= 40) break; }
     DIR *dp = opendir(d);
     if (!dp) { flog("local: opendir fail %s", d); continue; }
@@ -5827,6 +5938,7 @@ void draw_loop() {
           auto render_slot = [&](const LSlot &slot, float alpha, float rise, float sc,
                                  bool allow_highlight, bool dim) {
             if (!slot.active || alpha <= 0.01f) return;
+            if (!std::isfinite(cs.proj[5]) || cs.proj[5] <= 0.001f || cs.proj[5] > 100.0f) return;
             struct Ch { const char *p; int len; float w; };
             std::vector<Ch> chars;
             float units = 0;
@@ -6139,7 +6251,8 @@ void draw_loop() {
                         }
                       }
                     }
-                    if (!flash_hide) {
+                    if (!flash_hide && std::isfinite(gx2) && std::isfinite(gy2) && std::isfinite(glyph2) &&
+                        glyph2 > 0.5f && glyph2 < 3000.0f && std::fabs(gx2) < 50000.0f && std::fabs(gy2) < 50000.0f) {
                     cmds.push_back(text(ch, gx2 - glyph2 * 0.05f, gy2 + glyph2 * 0.05f, glyph2,
                                         ((afF / 2) << 24) | 0x000000u));
                     cmds.push_back(text(ch, gx2 + glyph2 * 0.05f, gy2 - glyph2 * 0.05f, glyph2,
@@ -6540,6 +6653,8 @@ static bool on_load(JNIEnv *, ModContext &) {
     }
   }
   if (!g_explicit_data) setup_paths();
+  flog("data dir: %s", g_data_dir.c_str());
+  LOGI("DangoProbe data dir = %s", g_data_dir.c_str());
   flog("=== DangoProbe v%s load ===", kDangoVer);
   // 尽早注册模块与悬浮球按钮：让启动器在 overlay 初始化扫描时就能看到
   try_register_all();

@@ -31,7 +31,7 @@
 #include <csignal>
 #include <unistd.h>
 #include <sys/system_properties.h>
-static const char *kDangoVer = "7.33";   // 统一版本号（横幅/关于页共用）
+static const char *kDangoVer = "7.34";   // 统一版本号（横幅/关于页共用）
 #include <errno.h>
 
 #define TAG "DangoProbe"
@@ -1044,6 +1044,9 @@ std::atomic<int> g_local_pending{ -1 };
 // 共享音乐目录（所有实例共用，实例外）：优先 Android/media 下，其次 Download
 std::string g_shared_music;
 void resolve_shared_music_dir();
+std::string g_fs_notice;
+long long g_fs_notice_until = 0;
+bool ensure_shared_music_dir(std::string &out_path);
 void query_display_size(JNIEnv *env);
 
 using AMGetActionFn = int (*)(void *, void *);
@@ -2783,10 +2786,16 @@ static void nm_build_content(JNIEnv *env, jobject root, int cx, int cy, int card
   } else if (g_nm_page == 3) {
     if (g_local_tracks.empty()) { auto_import_music(); extract_zips_in_music_dir(); scan_local_music(); }
     {
-      char lblbuf[128];
-      snprintf(lblbuf, sizeof(lblbuf), "共 %zu 首 · 第 %d 页（共享目录+data/music）",
-               g_local_tracks.size(), g_local_page + 1);
-      jobject lbl = nm_text(env, g_overlay_activity, lblbuf, 24, 0xFFB9B9B9);
+      char lblbuf[512];
+      const long long nowms2 = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch()).count();
+      if (!g_fs_notice.empty() && nowms2 < g_fs_notice_until) {
+        snprintf(lblbuf, sizeof(lblbuf), "%s", g_fs_notice.c_str());
+      } else {
+        snprintf(lblbuf, sizeof(lblbuf), "共 %zu 首 · 第 %d 页（共享目录+data/music）",
+                 g_local_tracks.size(), g_local_page + 1);
+      }
+      jobject lbl = nm_text(env, g_overlay_activity, lblbuf, 22, 0xFFB9B9B9);
       nm_add_view(env, root, lbl, contentX, y, contentW, 44); y += 52;
     }
     const int bw = (contentW - 16) / 2;
@@ -2827,8 +2836,13 @@ static void nm_build_content(JNIEnv *env, jobject root, int cx, int cy, int card
       nm_button(env, root, g_overlay_activity, 90, contentX + bw3 + 16, by3, bw3, 80, "上一页", 26);
       nm_button(env, root, g_overlay_activity, 91, contentX + (bw3 + 16) * 2, by3, bw3, 80, "下一页", 26);
       // 导入按钮已移除（系统选择器回调会崩溃）
-      nm_button(env, root, g_overlay_activity, 121, contentX, by3 + 96, contentW, 84,
-                "📋 复制音乐文件夹路径", 26);
+      {
+        const int bw4 = (contentW - 16) / 2;
+        nm_button(env, root, g_overlay_activity, 121, contentX, by3 + 96, bw4, 84,
+                  "📋 复制路径", 26);
+        nm_button(env, root, g_overlay_activity, 137, contentX + bw4 + 16, by3 + 96, bw4, 84,
+                  "📁 创建文件夹", 26);
+      }
       {
         std::string delLabel = "删除模式：关";
         if (g_local_delete_mode.load()) {
@@ -3305,6 +3319,24 @@ void nm_tap(JNIEnv *env, float x, float y) {
     case 30: g_show_trans.store(!g_show_trans.load()); break;
     case 32: break;
     case 58: g_wrap_enabled.store(!g_wrap_enabled.load()); break;
+    case 137: {
+      std::string path;
+      const bool ok = ensure_shared_music_dir(path);
+      const long long nowms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch()).count();
+      if (ok) {
+        g_fs_notice = "✅ 已创建音乐文件夹：" + path;
+        set_notice("音乐文件夹已创建/就绪");
+        flog("fs: ensure shared dir ok: %s", path.c_str());
+        scan_local_music();
+      } else {
+        g_fs_notice = "❌ 创建音乐文件夹失败，请检查存储权限";
+        set_notice("创建失败");
+      }
+      g_fs_notice_until = nowms + 6000;
+      nm_rebuild(env);
+      return;
+    }
     case 130:
       g_online_lyrics.store(!g_online_lyrics.load());
       flog("online lyrics -> %d", (int)g_online_lyrics.load());
@@ -4674,6 +4706,29 @@ static void extract_zips_in_music_dir() {
     std::remove(zp.c_str());
     flog("unzip: %s -> %d files", zp.c_str(), got);
   }
+}
+
+bool ensure_shared_music_dir(std::string &out_path) {
+  const std::string dir = "/sdcard/Android/media/org.levimc.launcher/minecraft/DangoMusic";
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  DIR *dp = opendir(dir.c_str());
+  if (!dp) {
+    flog("fs: create shared dir failed: %s (errno=%d)", dir.c_str(), errno);
+    return false;
+  }
+  closedir(dp);
+  // 写一份说明（如果还没有）
+  const std::string readme = dir + "/把歌放这里.txt";
+  if (access(readme.c_str(), F_OK) != 0) {
+    if (FILE *f = fopen(readme.c_str(), "w")) {
+      fprintf(f, "把歌曲文件（mp3/flac/m4a/ogg/wav/aac/ncm）放进这个文件夹\n然后进游戏：点悬浮球 → 本地 → 重新扫描\n");
+      fclose(f);
+    }
+  }
+  g_shared_music = dir;
+  out_path = dir;
+  return true;
 }
 
 static int count_audio_in_dir(const char *d) {

@@ -31,7 +31,7 @@
 #include <csignal>
 #include <unistd.h>
 #include <sys/system_properties.h>
-static const char *kDangoVer = "7.34";   // 统一版本号（横幅/关于页共用）
+static const char *kDangoVer = "7.35";   // 统一版本号（横幅/关于页共用）
 #include <errno.h>
 
 #define TAG "DangoProbe"
@@ -1365,7 +1365,7 @@ static bool import_ext_ok(const std::string &nameIn) {
 }
 
 // 从 zip 流里解压所有音频/歌词到 data/music，返回导入文件数
-static int import_zip_stream(JNIEnv *env, jobject inStream) {
+static int import_zip_stream(JNIEnv *env, jobject inStream, const std::string &outDir) {
   if (!env || !inStream) return 0;
   jclass bisCls = env->FindClass("java/io/BufferedInputStream");
   jmethodID bisCtor = bisCls ? env->GetMethodID(bisCls, "<init>", "(Ljava/io/InputStream;)V") : nullptr;
@@ -1382,7 +1382,7 @@ static int import_zip_stream(JNIEnv *env, jobject inStream) {
   jclass isCls = env->FindClass("java/io/InputStream");
   jbyteArray buf = env->NewByteArray(65536);
   std::string tmp(65536, '\0');
-  std::string dir = g_data_dir + "/music";
+  std::string dir = outDir.empty() ? (g_data_dir + "/music") : outDir;
   system(("mkdir -p \"" + dir + "\"").c_str());
   int count = 0;
   for (int guard = 0; guard < 2000; ++guard) {
@@ -1467,7 +1467,7 @@ bool copy_content_uri_to_music(JNIEnv *env, jobject activity, const std::string 
     std::string low = name;
     for (auto &c : low) c = (char)tolower((unsigned char)c);
     if (low.size() > 4 && low.compare(low.size() - 4, 4, ".zip") == 0) {
-      const int cnt = import_zip_stream(env, is);
+      const int cnt = import_zip_stream(env, is, "");
       jclass isClsZ = env->FindClass("java/io/InputStream");
       jmethodID closeZ = isClsZ ? env->GetMethodID(isClsZ, "close", "()V") : nullptr;
       if (closeZ) env->CallVoidMethod(is, closeZ);
@@ -4676,35 +4676,46 @@ static void auto_import_music() {
 // 把 music 目录里的 zip 压缩包自动解压（里面的音频/歌词导入后删除 zip）
 static void extract_zips_in_music_dir() {
   if (g_data_dir.empty()) return;
-  const std::string dir = g_data_dir + "/music";
-  DIR *d = opendir(dir.c_str());
-  if (!d) return;
-  std::vector<std::string> zips;
-  while (struct dirent *ent = readdir(d)) {
-    std::string name = ent->d_name;
-    if (name.size() > 4) {
-      std::string low = name;
-      for (auto &c : low) c = (char)tolower((unsigned char)c);
-      if (low.compare(low.size() - 4, 4, ".zip") == 0) zips.push_back(dir + "/" + name);
+  resolve_shared_music_dir();
+  std::vector<std::string> scanDirs;
+  if (!g_shared_music.empty()) scanDirs.push_back(g_shared_music);
+  const std::string instDir = g_data_dir + "/music";
+  if (std::find(scanDirs.begin(), scanDirs.end(), instDir) == scanDirs.end()) scanDirs.push_back(instDir);
+  struct ZipJob { std::string path; std::string dest; };
+  std::vector<ZipJob> zips;
+  for (const auto &dir : scanDirs) {
+    DIR *d = opendir(dir.c_str());
+    if (!d) continue;
+    while (struct dirent *ent = readdir(d)) {
+      std::string name = ent->d_name;
+      if (name.size() > 4) {
+        std::string low = name;
+        for (auto &c : low) c = (char)tolower((unsigned char)c);
+        if (low.compare(low.size() - 4, 4, ".zip") == 0) {
+          const std::string dest = (dir == g_shared_music) ? g_shared_music : instDir;
+          zips.push_back({dir + "/" + name, dest});
+        }
+      }
     }
+    closedir(d);
   }
-  closedir(d);
   if (zips.empty()) return;
   JNIEnv *env = nullptr;
   if (g_vm) g_vm->GetEnv((void **)&env, JNI_VERSION_1_6);
   if (!env) return;
-  for (auto &zp : zips) {
+  for (auto &job : zips) {
+    const std::string &zp = job.path;
     jclass fisCls = env->FindClass("java/io/FileInputStream");
     jmethodID fisCtor = fisCls ? env->GetMethodID(fisCls, "<init>", "(Ljava/lang/String;)V") : nullptr;
     jstring js = env->NewStringUTF(zp.c_str());
     jobject fis = (fisCtor && js) ? env->NewObject(fisCls, fisCtor, js) : nullptr;
     if (!fis) { env->ExceptionClear(); continue; }
-    const int got = import_zip_stream(env, fis);
+    const int got = import_zip_stream(env, fis, job.dest);
     jmethodID closeM = fisCls ? env->GetMethodID(fisCls, "close", "()V") : nullptr;
     if (closeM) env->CallVoidMethod(fis, closeM);
     if (env->ExceptionCheck()) env->ExceptionClear();
     std::remove(zp.c_str());
-    flog("unzip: %s -> %d files", zp.c_str(), got);
+    flog("unzip: %s -> %d files (dest=%s)", zp.c_str(), got, job.dest.c_str());
   }
 }
 

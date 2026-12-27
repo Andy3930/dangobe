@@ -31,7 +31,7 @@
 #include <csignal>
 #include <unistd.h>
 #include <sys/system_properties.h>
-static const char *kDangoVer = "7.35";   // 统一版本号（横幅/关于页共用）
+static const char *kDangoVer = "7.62";   // 统一版本号（横幅/关于页共用）
 #include <errno.h>
 
 #define TAG "DangoProbe"
@@ -95,6 +95,9 @@ int hook(void *target, void *detour, void **original, HookPriority priority = No
 namespace {
 
 bool kugou_try_krc(const std::string &title, const std::string &artist);
+static bool qq_qrc_fetch_lyric(const std::string &mid, long long songid, const std::string &title,
+                               const std::string &artist, const std::string &album, int dur_s, int session = -1);
+static bool qq_credit_line(const std::string &ln);
 static std::string b64_decode(const std::string &in);
 
 std::string g_log_path, g_data_dir, g_module_id;
@@ -1026,6 +1029,10 @@ float g_ball_r = 52.0f;
 void toggle_menu();
 void nm_update(JNIEnv *env);
 void nm_tap(JNIEnv *env, float x, float y);
+extern int g_nm_page;
+static std::atomic<bool> g_nm_pb_drag{false};
+static void nm_pb_touch(JNIEnv *env, float x, bool commit);
+static bool nm_pb_hit(float x, float y);
 int nm_hit_test(float x, float y);
 extern std::atomic<int> g_preview_until;
 static void scan_local_music();
@@ -1242,12 +1249,29 @@ bool pl_touch_detour(void *env, void *self, int action, int pointerId, float x, 
     if (masked == 0) {
       nm_down_x3.store((int)cx_touch);
       nm_down_y3.store((int)cy_touch);
+      if (g_nm_page == 0 && nm_pb_hit(cx_touch, cy_touch)) {
+        g_nm_pb_drag.store(true);
+        nm_down_id.store(0);
+        nm_pb_touch((JNIEnv *)env, cx_touch, false);
+        flog("nmenu: pb down at (%.0f,%.0f)", cx_touch, cy_touch);
+        return true;
+      }
+      g_nm_pb_drag.store(false);
       const int did0 = nm_hit_test(cx_touch, cy_touch);
       nm_down_id.store(did0);
       flog("touch down raw=(%.0f,%.0f) corrected=(%.0f,%.0f) -> id=%d", x, y, cx_touch, cy_touch, did0);
       return true;
     }
+    if (masked == 2) {
+      if (g_nm_pb_drag.load() && g_nm_page == 0) nm_pb_touch((JNIEnv *)env, cx_touch, false);
+      return true;
+    }
     if (masked == 1) {
+      if (g_nm_pb_drag.exchange(false)) {
+        nm_pb_touch((JNIEnv *)env, cx_touch, true);
+        nm_down_id.store(0);
+        return true;
+      }
       const float tapx = (float)nm_down_x3.load();
       const float tapy = (float)nm_down_y3.load();
       const int dx = (int)cx_touch - (int)tapx;
@@ -2169,6 +2193,7 @@ void overlay_resize(JNIEnv *env) {
 }
 
 std::atomic<int> g_pos_ms{-1};
+std::atomic<long long> g_pos_sample_mono{-1};   // g_pos_ms 采样时的 steady_clock 毫秒
 std::atomic<int> g_dur_ms{0};
 std::atomic<bool> g_audio_started{false};
 std::atomic<bool> g_audio_finished{false};   // 一首歌自然播完
@@ -2288,6 +2313,16 @@ std::string g_qr_shown;   // 已显示的二维码内容（避免重复重建）
 struct NmBtn { int id; int x, y, w, h; jobject tv; jobject tvGlobal; };
 static std::vector<NmBtn> g_nm_btns;
 static std::mutex g_nm_mu;
+// 播放页进度条（可拖动）
+static std::mutex g_pb_mu;
+static jobject g_nm_pb = nullptr;
+static int g_nm_pb_x = 0, g_nm_pb_y = 0, g_nm_pb_w = 0, g_nm_pb_h = 0;
+static jobject nm_pb_create(JNIEnv *env, jobject ctx);
+static void nm_pb_clear(JNIEnv *env);
+static void nm_pb_set_progress(int v);
+static void nm_pb_touch(JNIEnv *env, float x, bool commit);
+static bool nm_pb_hit(float x, float y);
+static void nm_progress_tick();
 
 static jobject nm_text(JNIEnv *env, jobject ctx, const char *s, float sizePx, jint color) {
   jclass tv = env->FindClass("android/widget/TextView");
@@ -2396,6 +2431,102 @@ void nm_setup_native_touch(JNIEnv *env) {
   g_tap_listener = env->NewGlobalRef(inst);
   g_nm_native_touch.store(true);
   flog("tap: native click listener ready");
+}
+
+static jobject nm_pb_create(JNIEnv *env, jobject ctx) {
+  jclass pbCls = env->FindClass("android/widget/ProgressBar");
+  if (!pbCls) { env->ExceptionClear(); return nullptr; }
+  jint style = 0;
+  jclass attrCls = env->FindClass("android/R$attr");
+  if (attrCls) {
+    jfieldID f = env->GetStaticFieldID(attrCls, "progressBarStyleHorizontal", "I");
+    if (f) style = env->GetStaticIntField(attrCls, f);
+  }
+  if (env->ExceptionCheck()) { env->ExceptionClear(); style = 0; }
+  jmethodID ctor = env->GetMethodID(pbCls, "<init>", "(Landroid/content/Context;Landroid/util/AttributeSet;I)V");
+  jobject pb = ctor ? env->NewObject(pbCls, ctor, ctx, (jobject)nullptr, style) : nullptr;
+  if (env->ExceptionCheck()) { env->ExceptionClear(); return nullptr; }
+  if (pb) {
+    jmethodID setMax = env->GetMethodID(pbCls, "setMax", "(I)V");
+    if (setMax) env->CallVoidMethod(pb, setMax, (jint)1000);
+    jclass cslCls = env->FindClass("android/content/res/ColorStateList");
+    jmethodID valueOf = cslCls ? env->GetStaticMethodID(cslCls, "valueOf", "(I)Landroid/content/res/ColorStateList;") : nullptr;
+    jobject csl = valueOf ? env->CallStaticObjectMethod(cslCls, valueOf, (jint)0xFF7FE7FF) : nullptr;
+    if (csl) {
+      jmethodID setTint = env->GetMethodID(pbCls, "setProgressTintList", "(Landroid/content/res/ColorStateList;)V");
+      if (setTint) env->CallVoidMethod(pb, setTint, csl);
+      jobject csl2 = valueOf ? env->CallStaticObjectMethod(cslCls, valueOf, (jint)0x55FFFFFF) : nullptr;
+      jmethodID setBgTint = env->GetMethodID(pbCls, "setProgressBackgroundTintList", "(Landroid/content/res/ColorStateList;)V");
+      if (setBgTint && csl2) env->CallVoidMethod(pb, setBgTint, csl2);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+  }
+  if (pbCls) env->DeleteLocalRef(pbCls);
+  return pb;
+}
+
+static void nm_pb_clear(JNIEnv *env) {
+  std::lock_guard<std::mutex> lk(g_pb_mu);
+  if (g_nm_pb && env) env->DeleteGlobalRef(g_nm_pb);
+  g_nm_pb = nullptr;
+  g_nm_pb_w = 0; g_nm_pb_h = 0;
+  g_nm_pb_drag.store(false);
+}
+
+static void nm_pb_set_progress(int v) {
+  if (!g_vm) return;
+  // 全程持锁：避免主线程 nm_rebuild/nm_close 删除 GlobalRef 时绘制线程还在用旧引用（曾导致崩溃）
+  std::lock_guard<std::mutex> lk(g_pb_mu);
+  if (!g_nm_pb) return;
+  JNIEnv *env = nullptr; bool attached = false;
+  if (g_vm->GetEnv((void **)&env, JNI_VERSION_1_6) == JNI_EDETACHED) {
+    if (g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+    attached = true;
+  }
+  jclass pbCls = env->FindClass("android/widget/ProgressBar");
+  jmethodID setProg = pbCls ? env->GetMethodID(pbCls, "setProgress", "(I)V") : nullptr;
+  if (setProg) env->CallVoidMethod(g_nm_pb, setProg, (jint)v);
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  if (attached) g_vm->DetachCurrentThread();
+}
+
+static bool nm_pb_hit(float x, float y) {
+  if (g_nm_pb_w <= 0) return false;
+  return x >= g_nm_pb_x && x <= g_nm_pb_x + g_nm_pb_w && y >= g_nm_pb_y && y <= g_nm_pb_y + g_nm_pb_h;
+}
+
+static void nm_pb_touch(JNIEnv *env, float x, bool commit) {
+  const int dur = g_dur_ms.load();
+  if (dur <= 0) return;
+  float f = (x - (float)g_nm_pb_x - 12.0f) / (float)std::max(1, g_nm_pb_w - 24);
+  if (f < 0.0f) f = 0.0f;
+  if (f > 1.0f) f = 1.0f;
+  nm_pb_set_progress((int)(f * 1000.0f));
+  if (commit) {
+    const int ms = (int)(f * (float)dur);
+    g_pos_ms.store(ms);
+    extern std::atomic<long long> g_pos_sample_mono;
+    g_pos_sample_mono.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+    g_seek_req.store(ms);
+    flog("nmenu: pb seek -> %d ms", ms);
+  }
+}
+
+static void nm_progress_tick() {
+  if (!g_nm_on.load() || g_nm_page != 0) return;
+  if (g_nm_pb_drag.load()) return;
+  static long long last = 0;
+  const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  if (now - last < 250) return;
+  last = now;
+  const int dur = g_dur_ms.load();
+  if (dur <= 0) return;
+  int pos = g_pos_ms.load();
+  if (pos < 0) pos = 0;
+  if (pos > dur) pos = dur;
+  nm_pb_set_progress((int)((long long)pos * 1000 / dur));
 }
 
 static jobject nm_button(JNIEnv *env, jobject root, jobject ctx, int id, int x, int y, int w, int h,
@@ -2621,6 +2752,7 @@ void login_bodian_start() {}
 
 
 static void nm_build_content(JNIEnv *env, jobject root, int cx, int cy, int cardW, int cardH) {
+  nm_pb_clear(env);
   { std::lock_guard<std::mutex> lk(g_nm_mu); g_nm_btns.clear(); }
   // 卡片背景
   jobject card = nm_text(env, g_overlay_activity, "", 1.0f, 0);
@@ -2666,13 +2798,6 @@ static void nm_build_content(JNIEnv *env, jobject root, int cx, int cy, int card
   };
   char buf[96];
   if (g_nm_page == 0) {
-    {
-      std::string nowTitle = get_now_title();
-      jobject nt = nm_text(env, g_overlay_activity,
-                           nowTitle.empty() ? "当前没有播放" : nowTitle.c_str(), 30, 0xFFEDEDED);
-      nm_add_view(env, root, nt, contentX, y, contentW, 54);
-      y += 54 + 12;
-    }
     row2(1, (!g_audio_started.load() || g_paused.load()) ? "▶ 播放" : "⏸ 暂停", 2, "⏮ 上一首");
     row2(3, "⏭ 下一首", 7, g_lyrics_on.load() ? "歌词：开" : "歌词：关");
     row2(5, "🔉 音量 -", 6, "🔊 音量 +");
@@ -2683,6 +2808,31 @@ static void nm_build_content(JNIEnv *env, jobject root, int cx, int cy, int card
       for (int i = 0; i < 3; ++i)
         nm_button(env, root, g_overlay_activity, 97 + i, contentX + (bw5 + 14) * i, y, bw5, 70, pm[i], 26);
       y += 70 + 10;
+    }
+    // 歌名移到页面下方，上方加一条可拖动的进度条
+    {
+      const int titleH = 54;
+      const int titleY = cy + cardH - P - titleH;
+      const int pbH = 26;
+      const int pbY = titleY - 20 - pbH;
+      jobject pb = nm_pb_create(env, g_overlay_activity);
+      if (pb) {
+        nm_add_view(env, root, pb, contentX, pbY, contentW, pbH);
+        std::lock_guard<std::mutex> lk(g_pb_mu);
+        if (g_nm_pb) env->DeleteGlobalRef(g_nm_pb);
+        g_nm_pb = env->NewGlobalRef(pb);
+        g_nm_pb_x = contentX - 12; g_nm_pb_y = pbY - 18;
+        g_nm_pb_w = contentW + 24; g_nm_pb_h = pbH + 36;
+      }
+      std::string nowTitle = get_now_title();
+      jobject nt = nm_text(env, g_overlay_activity,
+                           nowTitle.empty() ? "当前没有播放" : nowTitle.c_str(), 30, 0xFFEDEDED);
+      nm_add_view(env, root, nt, contentX, titleY, contentW, titleH);
+      const int dur0 = g_dur_ms.load();
+      if (dur0 > 0) {
+        int pos0 = g_pos_ms.load(); if (pos0 < 0) pos0 = 0; if (pos0 > dur0) pos0 = dur0;
+        nm_pb_set_progress((int)((long long)pos0 * 1000 / dur0));
+      }
     }
   } else if (g_nm_page == 1) {
     // 紧凑布局：所有行显式推进 y，避免重叠
@@ -2959,6 +3109,7 @@ void nm_close(JNIEnv *env) {
   if (!g_nm_on.load()) return;
   g_nm_on.store(false);
   g_menu_open.store(false);
+  nm_pb_clear(env);
   if (env && g_nm_wm && g_nm_root) {
     jclass wmCls = env->FindClass("android/view/WindowManager");
     jclass vgCls = env->FindClass("android/view/ViewGroup");
@@ -3001,6 +3152,7 @@ static void nm_set_text(JNIEnv *env, jobject tv, const char *s, jint color) {
 
 std::string jni_http_get(const std::string &url);
 std::vector<unsigned char> jni_http_get_bytes(const std::string &url);
+thread_local std::string g_http_ref_override;   // 非空时替换默认 Referer（QQ 音乐接口需要）
 
 void request_cover(long long song_id) {
   (void)song_id;
@@ -3689,9 +3841,9 @@ std::string jni_http_get(const std::string &url) {
                       env->NewStringUTF("Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"));
   env->CallVoidMethod(conn, setH, env->NewStringUTF("Accept"), env->NewStringUTF("*/*"));
   env->CallVoidMethod(conn, setH, env->NewStringUTF("Accept-Language"), env->NewStringUTF("zh-CN,zh;q=0.9"));
-  env->CallVoidMethod(conn, setH, env->NewStringUTF("Referer"), env->NewStringUTF("https://music.163.com/"));
+  env->CallVoidMethod(conn, setH, env->NewStringUTF("Referer"), env->NewStringUTF(g_http_ref_override.empty() ? "https://music.163.com/" : g_http_ref_override.c_str()));
   if (!g_jar.empty()) env->CallVoidMethod(conn, setH, env->NewStringUTF("Cookie"), env->NewStringUTF(g_jar.c_str()));
-  env->CallVoidMethod(conn, setH, env->NewStringUTF("Referer"), env->NewStringUTF("https://music.163.com/"));
+  env->CallVoidMethod(conn, setH, env->NewStringUTF("Referer"), env->NewStringUTF(g_http_ref_override.empty() ? "https://music.163.com/" : g_http_ref_override.c_str()));
   {
     std::lock_guard<std::mutex> lk(g_login_mu);
     if (!g_cookie.empty()) env->CallVoidMethod(conn, setH, env->NewStringUTF("Cookie"), env->NewStringUTF(g_cookie.c_str()));
@@ -3822,11 +3974,16 @@ static YrcLineInfo g_yrc_li[kMaxYrcLines];
 static std::atomic<int> g_yrc_ready{0};
 
 
-std::string fetch_netease_lyric(long long id, std::string *trans_out) {
+struct LrcLine { int ms; std::string text; };
+std::vector<LrcLine> g_lrc;
+std::mutex g_lrc_mu;
+
+std::string fetch_netease_lyric(long long id, std::string *trans_out, int session = -1) {
   const std::string url = "https://music.163.com/api/song/lyric?id=" + std::to_string(id) +
                           "&lv=-1&kv=-1&tv=-1&yv=-1&ytv=-1";
   std::string js = jni_http_get(url);
   if (js.empty()) { flog("net: lyric fetch failed"); return {}; }
+  if (session >= 0 && session != g_song_serial.load()) { flog("net: stale lyric dropped id=%lld", id); return {}; }
   auto p = js.find("\"lyric\":\"");
   if (p == std::string::npos) { flog("net: lyric field missing (%zu bytes)", js.size()); return {}; }
   p += 9;
@@ -3840,6 +3997,7 @@ std::string fetch_netease_lyric(long long id, std::string *trans_out) {
   std::string txt = json_unescape(raw);
   flog("net: lyric %zu chars", txt.size());
   {
+    if (session >= 0 && session != g_song_serial.load()) { flog("net: stale yrc dropped id=%lld", id); return {}; }
     auto yp = js.find("\"yrc\"");
     if (yp != std::string::npos) {
       auto lp2 = js.find("\"lyric\":\"", yp);
@@ -3856,6 +4014,7 @@ std::string fetch_netease_lyric(long long id, std::string *trans_out) {
         if (ytext.size() > 32) {
           g_yrc_ready.store(0);
           int lineCnt = 0, charCnt = 0;
+          std::vector<std::pair<int, std::string>> ylrc_lines;
           size_t ypos = 0;
           while (ypos < ytext.size() && lineCnt < kMaxYrcLines) {
             size_t ynl = ytext.find('\n', ypos);
@@ -3895,12 +4054,35 @@ std::string fetch_netease_lyric(long long id, std::string *trans_out) {
               g_yrc_li[lineCnt].off = yoff;
               g_yrc_li[lineCnt].cnt = charCnt - yoff;
               ++lineCnt;
+              // 提取该行纯文本（去掉 (start,dur,0) 标签），用 YRC 自己的行时间重建 LRC
+              std::string ytxt;
+              for (size_t k = yrb + 1; k < ys.size();) {
+                if (ys[k] == '(') {
+                  const size_t ye = ys.find(')', k);
+                  if (ye == std::string::npos) break;
+                  k = ye + 1;
+                  continue;
+                }
+                ytxt += ys[k++];
+              }
+              while (!ytxt.empty() && (ytxt.back() == '\r' || ytxt.back() == ' ')) ytxt.pop_back();
+              if (!ytxt.empty()) ylrc_lines.push_back({yls, ytxt});
             }
           }
           g_yrc_lineCnt = lineCnt;
           g_yrc_charCnt = charCnt;
           g_yrc_ready.store(lineCnt > 0 ? 1 : 0);
           flog("yrc: %d lines, %d chars", lineCnt, charCnt);
+          if (lineCnt > 0 && ylrc_lines.size() >= 3) {
+            // NetEase 的 LRC 行时间偶尔和 YRC 逐字时间对不上（例如 Letting Go 的 That's why / I'm letting go），
+            // 有逐字数据时以 YRC 的行时间/文本为准，行切换、淡出、逐字高亮就完全一致
+            std::vector<LrcLine> nl;
+            nl.reserve(ylrc_lines.size());
+            for (auto &yl : ylrc_lines) nl.push_back({yl.first, yl.second});
+            { std::lock_guard<std::mutex> lk(g_lrc_mu); g_lrc.swap(nl); }
+            g_lyric_blank.store(g_lrc.empty());
+            flog("yrc: rebuilt lrc lines from yrc: %zu", g_lrc.size());
+          }
         }
       }
     }
@@ -4139,7 +4321,7 @@ void audio_thread_once() {
     src_url = "https://music.163.com/song/media/outer/url?id=" + std::to_string(g_song_id.load()) + ".mp3";
     std::string trans;
     std::string lyr = g_online_lyrics.load() ? fetch_netease_lyric(g_song_id.load(), &trans) : std::string();
-    if (!lyr.empty()) parse_lrc_text(lyr);
+    if (!lyr.empty() && g_yrc_ready.load() != 1) parse_lrc_text(lyr);   // YRC 已重建行时保留 YRC 行时间
     if (!trans.empty()) parse_trans_text(trans);
     path = src_url;
   }
@@ -4227,6 +4409,8 @@ void audio_thread_once() {
     }
     if (g_switch_req.load() >= 0) break;
     const int p2 = env->CallIntMethod(mp, getPos);
+    g_pos_sample_mono.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
     g_pos_ms.store(p2);
     const int dur2 = g_dur_ms.load();
     bool finished = false;
@@ -4254,7 +4438,7 @@ void audio_thread_once() {
       g_audio_finished.store(true);
       break;
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
   }
   env->CallVoidMethod(mp, env->GetMethodID(cls, "release", "()V"));
   g_vm->DetachCurrentThread();
@@ -4262,9 +4446,25 @@ void audio_thread_once() {
 }
 
 // ---- LRC ------------------------------------------------------------------
-struct LrcLine { int ms; std::string text; };
-std::vector<LrcLine> g_lrc;
-std::mutex g_lrc_mu;
+
+static int lrc_time_ms(const std::string &ts) {
+  const size_t colon = ts.find(':');
+  if (colon == std::string::npos) return -1;
+  int mm = 0, ss = 0;
+  if (sscanf(ts.c_str(), "%d:%d", &mm, &ss) != 2) return -1;
+  int ms = 0;
+  const char *p = ts.c_str() + colon + 1;
+  const char *dot = strchr(p, '.');
+  if (dot) {
+    const char *f = dot + 1;
+    int digits = 0, val = 0;
+    while (f[digits] >= '0' && f[digits] <= '9' && digits < 6) { val = val * 10 + (f[digits] - '0'); ++digits; }
+    if (digits == 1) ms = val * 100;
+    else if (digits == 2) ms = val * 10;
+    else if (digits >= 3) ms = val / (digits == 3 ? 1 : (digits == 4 ? 10 : 100));
+  }
+  return mm * 60000 + ss * 1000 + ms;
+}
 
 void parse_lrc_text(const std::string &all) {
   // 第一遍：统计“同时间戳出现两次”的行数，判断是否双语歌词
@@ -4279,12 +4479,11 @@ void parse_lrc_text(const std::string &all) {
       if (s0.size() < 10 || s0[0] != '[') continue;
       auto cl0 = s0.find(']');
       if (cl0 == std::string::npos) continue;
-      int m0 = 0, sec0 = 0, ms0 = 0;
-      if (sscanf(s0.substr(1, cl0 - 1).c_str(), "%d:%d.%d", &m0, &sec0, &ms0) != 3) continue;
+      const int abs0 = lrc_time_ms(s0.substr(1, cl0 - 1));
+      if (abs0 < 0) continue;
       std::string t0 = s0.substr(cl0 + 1);
       if (!t0.empty() && t0[0] == ' ') t0.erase(0, 1);
       if (t0.empty()) continue;
-      const int abs0 = m0 * 60000 + sec0 * 1000 + ms0;
       if (abs0 == lastMs) ++dupPairs;
       else ++totalLines;
       lastMs = abs0;
@@ -4306,11 +4505,10 @@ void parse_lrc_text(const std::string &all) {
     auto close = s.find(']');
     if (close == std::string::npos) continue;
     std::string ts = s.substr(1, close - 1);
-    int mm = 0, ss = 0, ms = 0;
-    if (sscanf(ts.c_str(), "%d:%d.%d", &mm, &ss, &ms) != 3) continue;
+    const int msAbs = lrc_time_ms(ts);
+    if (msAbs < 0) continue;
     std::string text = s.substr(close + 1);
     if (!text.empty() && text[0] == ' ') text.erase(0, 1);
-    const int msAbs = mm * 60000 + ss * 1000 + ms;
     if (text.empty()) {
       // 空时间戳行 = 间奏/空白标记，保留下来用于清空歌词
       outLrc.push_back({msAbs, ""});
@@ -4368,12 +4566,30 @@ void parse_trans_text(const std::string &all) {
     auto close = s.find(']');
     if (close == std::string::npos) continue;
     std::string ts = s.substr(1, close - 1);
-    int mm = 0, ss = 0, ms = 0;
-    if (sscanf(ts.c_str(), "%d:%d.%d", &mm, &ss, &ms) != 3) continue;
+    const int tms = lrc_time_ms(ts);
+    if (tms < 0) continue;
     std::string text = s.substr(close + 1);
     if (!text.empty() && text[0] == ' ') text.erase(0, 1);
     if (text.empty()) continue;
-    out.push_back({mm * 60000 + ss * 1000 + ms, text});
+    if (text == "//" || text.find("TME享有") != std::string::npos ||
+        text.find("本翻译作品") != std::string::npos || text.find("著作权") != std::string::npos) continue;
+    out.push_back({tms, text});
+  }
+  // 翻译行必须和歌词行时间对得上；对不上的（接口给了别的歌/错位的翻译）直接丢弃
+  {
+    std::lock_guard<std::mutex> lk(g_lrc_mu);
+    if (!out.empty() && g_lrc.size() >= 4) {
+      int matched = 0;
+      for (auto &tr : out) {
+        for (auto &ln : g_lrc) {
+          if (std::abs(tr.first - ln.ms) <= 500) { ++matched; break; }
+        }
+      }
+      if (matched * 100 < (int)out.size() * 60) {
+        flog("trans: ignored %zu lines (%d aligned with lyrics)", out.size(), matched);
+        out.clear();
+      }
+    }
   }
   {
     std::lock_guard<std::mutex> lk(g_trans_mu);
@@ -4983,7 +5199,7 @@ static long long identify_local_song_simple(const std::string &base, int dur,
   long long bestId = 0; int bestScore = -1;
   std::string bestName, bestArtist;
   auto doQuery = [&](const std::string &raw, const std::string &qtitle, const std::string &qartist) {
-    std::string js = jni_http_get("https://music.163.com/api/search/get/web?s=" + url_encode(raw) +
+    std::string js = jni_http_get("https://music.163.com/api/search/get?s=" + url_encode(raw) +
                                   "&type=1&offset=0&limit=8");
     auto sp = js.find("\"songs\"");
     if (sp == std::string::npos) return;
@@ -5089,12 +5305,21 @@ static void play_local_track(int i) {
   clear_lyrics_now();
   g_lyric_reset.store(true);
   g_song_serial.fetch_add(1);
+  const int my_serial = g_song_serial.load();
   g_audio_finished.store(false);
   {
     std::string k = g_local_tracks[(size_t)i].first;   // 文件名作为 key
     sync_set_song(k);
   }
   const std::string &path = g_local_tracks[(size_t)i].second;
+  {
+    // 先按文件名立即更新“正在播放”标题（NCM 解密/歌词加载较慢，切歌后标题不能再等线程结束）
+    std::string t = path;
+    size_t sl = t.rfind('/'); if (sl != std::string::npos) t = t.substr(sl + 1);
+    size_t dt = t.rfind('.'); if (dt != std::string::npos) t = t.substr(0, dt);
+    for (auto &c : t) if (c == '_') c = ' ';
+    set_now_title(t);
+  }
   std::string low = path;
   for (auto &c : low) c = (char)tolower((unsigned char)c);
   if (low.size() >= 4 && low.compare(low.size() - 4, 4, ".ncm") == 0) {
@@ -5127,7 +5352,7 @@ static void play_local_track(int i) {
     size_t dot2 = fname.rfind('.');
     if (dot2 != std::string::npos) fname = fname.substr(0, dot2);
     for (auto &c : fname) if (c == '_') c = ' ';
-    std::thread([fname, path] {
+    std::thread([fname, path, my_serial] {
       // 解析「歌手 - 歌名」，并做结果校验以降低错配
       std::string artist, title;
       size_t sep = fname.find(" - ");
@@ -5156,6 +5381,145 @@ static void play_local_track(int i) {
       // 多候选择优：标题 + 歌手 + 时长（避免同名的别的歌）
       const int localDur = local_audio_duration_ms(path);
       flog("local: dur=%dms title='%s' artist='%s'", localDur, title.c_str(), artist.c_str());
+      auto stale = [&]() { return my_serial != g_song_serial.load(); };
+      // ---- QQ 音乐歌词候选（与网易云同时比对，最后选分数更高的） ----
+      std::string qq_best_mid, qq_best_album, qq_best_title, qq_best_artist;
+      long long qq_best_songid = 0;
+      int qq_best_dur_s = 0;
+      int qq_best_score = -1;
+      {
+        auto strip_parens = [](std::string s) {
+          const char *pairs[4][2] = {{"(", ")"}, {"（", "）"}, {"[", "]"}, {"【", "】"}};
+          for (auto &pr : pairs) {
+            const std::string op = pr[0], cl = pr[1];
+            for (;;) {
+              auto a = s.find(op);
+              if (a == std::string::npos) break;
+              auto b = s.find(cl, a + op.size());
+              if (b == std::string::npos) break;
+              s.erase(a, b - a + cl.size());
+            }
+          }
+          return s;
+        };
+        struct Qc { std::string mid, name, artist, album; long long songid; int dur_s; };
+        auto qq_search = [&](const std::string &raw) {
+          std::vector<Qc> out;
+          std::string js = jni_http_get("https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w=" +
+                                        url_encode(raw) + "&format=json&p=1&n=8");
+          // QQ 返回里有两个 list：semantic.list（空）在前，song.list 在后面，必须取 song 里的
+          auto sp = js.find("\"song\"");
+          if (sp == std::string::npos) sp = 0;
+          auto lp = js.find("\"list\"", sp);
+          if (lp == std::string::npos) return out;
+          auto lb = js.find('[', lp);
+          if (lb == std::string::npos) return out;
+          int depth = 1; bool in_str = false, esc = false; size_t obj_start = 0;
+          for (size_t i = lb + 1; i < js.size(); ++i) {
+            const char c = js[i];
+            if (in_str) {
+              if (esc) esc = false;
+              else if (c == '\\') esc = true;
+              else if (c == '"') in_str = false;
+              continue;
+            }
+            if (c == '"') { in_str = true; continue; }
+            if (c == '{') { if (depth == 1) obj_start = i; ++depth; }
+            else if (c == '[') ++depth;
+            else if (c == '}') {
+              if (depth == 2) {
+                const std::string obj = js.substr(obj_start, i - obj_start + 1);
+                Qc cd{};
+                cd.mid = json_str_field(obj, "songmid");
+                cd.name = json_str_field(obj, "songname");
+                cd.album = json_str_field(obj, "albumname");
+                cd.songid = json_ll_field(obj, "songid");
+                auto sp2 = obj.find("\"singer\"");
+                if (sp2 != std::string::npos) {
+                  auto lb2 = obj.find('[', sp2);
+                  if (lb2 != std::string::npos) {
+                    size_t p = lb2;
+                    for (;;) {
+                      auto np = obj.find("\"name\":\"", p);
+                      if (np == std::string::npos) break;
+                      np += 8;
+                      std::string raw_nm;
+                      for (size_t k = np; k < obj.size(); ++k) {
+                        if (obj[k] == '\\' && k + 1 < obj.size()) { raw_nm += obj[k]; raw_nm += obj[++k]; continue; }
+                        if (obj[k] == '"') break;
+                        raw_nm += obj[k];
+                      }
+                      const std::string nm = json_unescape(raw_nm);
+                      if (!nm.empty()) { if (!cd.artist.empty()) cd.artist += "/"; cd.artist += nm; }
+                      p = np + raw_nm.size() + 1;
+                    }
+                  }
+                }
+                cd.dur_s = json_int_field(obj, "interval");
+                if (!cd.mid.empty() && !cd.name.empty()) out.push_back(cd);
+              }
+              --depth;
+            } else if (c == ']') {
+              --depth;
+              if (depth <= 0) break;
+            }
+          }
+          return out;
+        };
+        auto qq_score = [&](const Qc &cd, const std::string &qtitle, const std::string &qartist) -> int {
+          const std::string nt = norm(strip_parens(qtitle)), nr = norm(strip_parens(cd.name));
+          if (nt.empty() || nr.empty()) return -1000;
+          int score = 0;
+          const bool title_exact = (nr == nt);
+          if (title_exact) score += 40;
+          else if (nr.find(nt) != std::string::npos || nt.find(nr) != std::string::npos) score += 25;
+          else return -1000;
+          // 本地是普通版时，别选到演唱会/现场/DJ/Remix/伴奏等版本（时间轴和歌词都不同）
+          auto has_variant = [](const std::string &s) {
+            static const char *kw[] = {"演唱会", "现场", "Live", "live", "LIVE", "DJ", "dj", "Remix",
+                                       "remix", "REMIX", "伴奏", "纯音乐", "翻唱", "Cover", "cover",
+                                       "加速", "慢速", "降调", "升调", "片段", "试听", "铃声",
+                                       "演奏", "钢琴版", "吉他版"};
+            for (auto k : kw) if (s.find(k) != std::string::npos) return true;
+            return false;
+          };
+          if (has_variant(cd.name) && !has_variant(qtitle)) score -= 60;
+          const std::string na = norm(qartist), car = norm(cd.artist);
+          if (!na.empty() && !car.empty()) {
+            if (car.find(na) != std::string::npos || na.find(car) != std::string::npos) score += 30;
+            else return -1000;   // QQ 上歌手对不上直接不要
+          } else if (na.empty()) {
+            // 只有标题的查询：要求标题完全相同且时长接近，避免配到同名不同歌
+            if (!title_exact) return -1000;
+            if (!(localDur > 1000 && cd.dur_s > 0 && std::abs(cd.dur_s * 1000 - localDur) <= 3000)) return -1000;
+          }
+          if (cd.dur_s > 0 && localDur > 1000) {
+            const int diff = std::abs(cd.dur_s * 1000 - localDur);
+            if (diff <= 3000) score += 40;
+            else if (diff <= 8000) score += 20;
+            else if (diff <= 15000) score += 5;
+            else score -= 30;
+          }
+          return score;
+        };
+        for (int qi = 0; qi < 2; ++qi) {
+          if (qi == 1 && (qq_best_score >= 50 || artist.empty())) break;
+          const std::string raw = (qi == 0) ? (title + " " + artist) : title;
+          if (raw.empty()) continue;
+          const auto cands = qq_search(raw);
+          for (auto &cd : cands) {
+            const int sc = qq_score(cd, title, (qi == 0) ? artist : "");
+            flog("qq: cand mid=%s name='%s' artist='%s' dur=%ds score=%d",
+                 cd.mid.c_str(), cd.name.c_str(), cd.artist.c_str(), cd.dur_s, sc);
+            if (sc > qq_best_score) {
+              qq_best_score = sc; qq_best_mid = cd.mid; qq_best_songid = cd.songid;
+              qq_best_album = cd.album; qq_best_dur_s = cd.dur_s;
+              qq_best_title = cd.name; qq_best_artist = cd.artist;
+            }
+          }
+        }
+        flog("local: qq best score=%d mid=%s", qq_best_score, qq_best_mid.c_str());
+      }
       struct Cand { long long id; std::string name, artist; int dur; };
       // 去掉嵌套的 album / artists / alias / transNames，再取顶层字段
       auto strip_nested = [](std::string obj, const std::string &key) {
@@ -5251,10 +5615,17 @@ static void play_local_track(int i) {
         }
         return out;
       };
-      auto tryQuery = [&](const std::string &raw, const std::string &qtitle, const std::string &qartist) -> long long {
-        std::string js = jni_http_get("https://music.163.com/api/search/get/web?s=" + url_encode(raw) +
+      struct NesPick { long long id; int score; };
+      auto tryQuery = [&](const std::string &raw, const std::string &qtitle, const std::string &qartist) -> NesPick {
+        const std::string qs = url_encode(raw);
+        std::string js = jni_http_get("https://music.163.com/api/search/get?s=" + qs +
                                       "&type=1&offset=0&limit=8");
-        const auto cands = parse_cands(js);
+        auto cands = parse_cands(js);
+        if (cands.empty()) {
+          js = jni_http_get("https://interface.music.163.com/api/search/get?s=" + qs +
+                            "&type=1&offset=0&limit=8");
+          cands = parse_cands(js);
+        }
         flog("local: query %s -> %zu cands", raw.c_str(), cands.size());
         long long bestId = 0;
         int bestScore = -1;
@@ -5263,19 +5634,23 @@ static void play_local_track(int i) {
           if (nt.empty() || nr.empty()) continue;
           int score = 0;
           if (nr == nt) score += 40;
+          else if (qartist.empty()) continue;   // 只有标题的查询：标题必须完全相同，避免同名不同歌
           else if (nr.find(nt) != std::string::npos || nt.find(nr) != std::string::npos) score += 25;
           else continue;
           const std::string na = norm(qartist), car = norm(cd.artist);
           if (!na.empty() && !car.empty()) {
             if (car.find(na) != std::string::npos || na.find(car) != std::string::npos) score += 30;
             else if (car.substr(0, 2) == na.substr(0, 2)) score += 8;
-            else score -= 15;
+            else if (nr == nt) score -= 15;          // 同名但歌手不同（可能是翻唱/转载），先保留低分
+            else continue;                            // 标题也不精确、歌手也不对：同名不同歌，直接跳过
           }
           if (localDur > 1000 && cd.dur > 0) {
-            const int diff = std::abs(cd.dur * 1000 - localDur);
+            const int cd_ms = (cd.dur < 10000) ? (cd.dur * 1000) : cd.dur;   // 接口返回毫秒；兼容秒
+            const int diff = std::abs(cd_ms - localDur);
             if (diff <= 3000) score += 40;
-            else if (diff <= 8000) score += 15;
-            else score -= 25;
+            else if (diff <= 8000) score += 20;
+            else if (diff <= 15000) score += 5;
+            else score -= 30;
           }
           flog("local: cand id=%lld name='%s' artist='%s' dur=%d score=%d",
                cd.id, cd.name.c_str(), cd.artist.c_str(), cd.dur, score);
@@ -5283,37 +5658,81 @@ static void play_local_track(int i) {
         }
         if (bestId > 0 && bestScore >= 25) {
           flog("local: picked id=%lld score=%d", bestId, bestScore);
-          return bestId;
+          return {bestId, bestScore};
         }
-        return -1;
+        return {0, -1};
       };
       // 文件名可能是「歌手 - 歌名」也可能是「歌名 - 歌手」，两种顺序都试，取分数高的
       long long id = 0;
+      int netease_score = -1;
       {
-        long long a = tryQuery(title + " " + artist, title, artist);
-        long long b = (sep != std::string::npos) ? tryQuery(artist + " " + title, artist, title) : 0;
-        long long c2 = tryQuery(title, title, "");
-        long long d2 = (sep != std::string::npos) ? tryQuery(artist, artist, "") : 0;
-        id = 0;
-        long long arr[4] = {a, b, c2, d2};
-        for (long long v : arr) if (v > 0) { id = v; break; }
+        NesPick a = tryQuery(title + " " + artist, title, artist);
+        NesPick b = (sep != std::string::npos) ? tryQuery(artist + " " + title, artist, title) : NesPick{0, -1};
+        NesPick c2 = tryQuery(title, title, "");
+        NesPick d2 = (sep != std::string::npos) ? tryQuery(artist, artist, "") : NesPick{0, -1};
+        NesPick arr[4] = {a, b, c2, d2};
+        for (auto &v : arr) if (v.id > 0) { id = v.id; netease_score = v.score; break; }
       }
-      if (id <= 0) {
-        flog("local: no confident netease match -> kugou fallback");
-        if (g_online_lyrics.load()) { kugou_try_krc(title, artist); kugou_try_krc(artist, title); }
-        return;
+      if (stale()) { flog("local: stale lyric thread (after search) dropped"); return; }
+      // ---- 两边候选都拿到了：比较分数，选更合适的来源 ----
+      const bool qq_ok = (qq_best_score >= 50 && !qq_best_mid.empty());
+      const bool ne_ok = (id > 0);
+      flog("local: source compare qq=%d ne=%d", qq_best_score, ne_ok ? netease_score : -1);
+      bool use_qq = qq_ok && (!ne_ok || qq_best_score >= netease_score);
+      if (use_qq) {
+        // 先尝试逐字 QRC（官方逐字时间轴）
+        if (qq_qrc_fetch_lyric(qq_best_mid, qq_best_songid, qq_best_title, qq_best_artist,
+                               qq_best_album, qq_best_dur_s, my_serial)) {
+          flog("local: qq qrc source chosen mid=%s score=%d", qq_best_mid.c_str(), qq_best_score);
+          return;
+        }
+        g_http_ref_override = "https://y.qq.com/";
+        std::string js = jni_http_get("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=" +
+                                      qq_best_mid + "&format=json&nobase64=1");
+        g_http_ref_override.clear();
+        const std::string qlyr = json_str_field(js, "lyric");
+        const std::string qtr = json_str_field(js, "trans");
+        if (!qlyr.empty()) {
+          // 过滤版权/制作/推广行（QQ 歌词里常夹带「听歌就在…星曜计划」、SP/OP、词曲制作人名单）
+          {
+            static const char *bad[] = {"作词", "作曲", "编曲", "制作人", "监制", "吉他", "贝斯", "弦乐",
+                                        "和音", "录音", "混音", "母带", "推广：", "SP：", "OP：", "发行：",
+                                        "出品：", "统筹：", "企划：", "营销：", "版权", "经纪", "原唱",
+                                        "词：", "曲：", "『听歌就在", "星曜计划", "未经许可", "不得翻唱",
+                                        "音乐制作", "录音工作室", "混音工作室", "母带后期", "《", "TME享有"};
+            std::string filtered;
+            size_t p0 = 0;
+            while (p0 <= qlyr.size()) {
+              size_t nl = qlyr.find('\n', p0);
+              std::string ln = qlyr.substr(p0, (nl == std::string::npos) ? std::string::npos : nl - p0);
+              p0 = (nl == std::string::npos) ? qlyr.size() + 1 : nl + 1;
+              bool drop = qq_credit_line(ln);
+              if (!drop) { filtered += ln; filtered += '\n'; }
+            }
+            if (stale()) { flog("local: stale qq lrc dropped mid=%s", qq_best_mid.c_str()); return; }
+            parse_lrc_text(filtered);
+          }
+          flog("local: qq lyric loaded mid=%s score=%d (netease=%d)", qq_best_mid.c_str(), qq_best_score, ne_ok ? netease_score : -1);
+          if (!qtr.empty() && !stale()) parse_trans_text(qtr);
+          return;
+        }
+        flog("qq: lyric empty mid=%s -> try netease", qq_best_mid.c_str());
       }
-      std::string trans;
-      std::string lyr = fetch_netease_lyric(id, &trans);
-      request_cover(id);
-      if (g_online_lyrics.load() && g_yrc_ready.load() == 0) kugou_try_krc(title, artist);
-      if (!lyr.empty()) {
-        parse_lrc_text(lyr);
-        flog("local: netease lyric loaded id=%lld", id);
-        // 网易云没有逐字数据时，去酷狗拿 KRC 逐字（只补逐字，不覆盖歌词文本）
-        if (g_online_lyrics.load() && g_yrc_ready.load() == 0) kugou_try_krc(title, artist);
+      if (ne_ok) {
+        std::string trans;
+        std::string lyr = fetch_netease_lyric(id, &trans, my_serial);
+        request_cover(id);
+        if (!lyr.empty() && !stale()) {
+          if (g_yrc_ready.load() != 1) parse_lrc_text(lyr);
+          flog("local: netease lyric loaded id=%lld score=%d (qq=%d)", id, netease_score, qq_best_score);
+          if (!trans.empty() && !stale()) parse_trans_text(trans);
+          if (g_online_lyrics.load() && g_yrc_ready.load() == 0 && !stale()) kugou_try_krc(title, artist);
+          return;
+        }
       }
-      if (!trans.empty()) parse_trans_text(trans);
+      if (stale()) { flog("local: stale lyric thread (before kugou) dropped"); return; }
+      flog("local: no lyrics from qq/netease -> kugou fallback");
+      if (g_online_lyrics.load()) { kugou_try_krc(title, artist); kugou_try_krc(artist, title); }
     }).detach();
   }
   g_audio_started.store(false);
@@ -5444,8 +5863,482 @@ static void krc_publish(const std::vector<int32_t> &cs, const std::vector<int32_
   g_yrc_ready.store(ln > 0 ? 1 : 0);
 }
 
+
+// ===================== QQ 音乐逐字歌词（QRC） =====================
+static std::string b64_encode(const std::string &in) {
+  static const char *T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  int v = 0, bits = -6;
+  for (unsigned char c : in) {
+    v = (v << 8) + c; bits += 8;
+    while (bits >= 0) { out += T[(v >> bits) & 63]; bits -= 6; }
+  }
+  if (bits > -6) out += T[((v << 8) >> (bits + 8)) & 63];
+  while (out.size() % 4) out += '=';
+  return out;
+}
+
+static std::string http_post_json(const std::string &url, const std::string &body) {
+  std::string out;
+  if (!g_vm) return out;
+  JNIEnv *env = nullptr; bool attached = false;
+  if (g_vm->GetEnv((void **)&env, JNI_VERSION_1_6) == JNI_EDETACHED) {
+    if (g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return out;
+    attached = true;
+  }
+  auto done = [&]() { if (attached) g_vm->DetachCurrentThread(); };
+  jclass urlCls = env->FindClass("java/net/URL");
+  jmethodID ctor = urlCls ? env->GetMethodID(urlCls, "<init>", "(Ljava/lang/String;)V") : nullptr;
+  jobject u = ctor ? env->NewObject(urlCls, ctor, env->NewStringUTF(url.c_str())) : nullptr;
+  if (!u || env->ExceptionCheck()) { env->ExceptionClear(); done(); return out; }
+  jmethodID openM = env->GetMethodID(urlCls, "openConnection", "()Ljava/net/URLConnection;");
+  jobject conn = env->CallObjectMethod(u, openM);
+  if (!conn || env->ExceptionCheck()) { env->ExceptionClear(); done(); return out; }
+  jclass hcCls = env->FindClass("java/net/HttpURLConnection");
+  jmethodID setM = hcCls ? env->GetMethodID(hcCls, "setRequestMethod", "(Ljava/lang/String;)V") : nullptr;
+  jmethodID setDo = hcCls ? env->GetMethodID(hcCls, "setDoOutput", "(Z)V") : nullptr;
+  if (setM) env->CallVoidMethod(conn, setM, env->NewStringUTF("POST"));
+  if (setDo) env->CallVoidMethod(conn, setDo, JNI_TRUE);
+  jclass connCls = env->FindClass("java/net/URLConnection");
+  jmethodID setH = connCls ? env->GetMethodID(connCls, "setRequestProperty", "(Ljava/lang/String;Ljava/lang/String;)V") : nullptr;
+  if (setH) {
+    env->CallVoidMethod(conn, setH, env->NewStringUTF("Content-Type"), env->NewStringUTF("application/json"));
+    env->CallVoidMethod(conn, setH, env->NewStringUTF("User-Agent"), env->NewStringUTF("okhttp/3.14.9"));
+    env->CallVoidMethod(conn, setH, env->NewStringUTF("Referer"), env->NewStringUTF("https://y.qq.com/"));
+    env->CallVoidMethod(conn, setH, env->NewStringUTF("Cookie"), env->NewStringUTF("tmeLoginType=-1;"));
+    env->CallVoidMethod(conn, setH, env->NewStringUTF("Accept-Encoding"), env->NewStringUTF("identity"));
+  }
+  jmethodID getOS = hcCls ? env->GetMethodID(hcCls, "getOutputStream", "()Ljava/io/OutputStream;") : nullptr;
+  jobject os = getOS ? env->CallObjectMethod(conn, getOS) : nullptr;
+  if (os) {
+    jclass osCls = env->FindClass("java/io/OutputStream");
+    jmethodID writeM = osCls ? env->GetMethodID(osCls, "write", "([B)V") : nullptr;
+    if (writeM) {
+      jbyteArray arr = env->NewByteArray((jsize)body.size());
+      env->SetByteArrayRegion(arr, 0, (jsize)body.size(), (const jbyte *)body.data());
+      env->CallVoidMethod(os, writeM, arr);
+    }
+    jmethodID closeM = osCls ? env->GetMethodID(osCls, "close", "()V") : nullptr;
+    if (closeM) env->CallVoidMethod(os, closeM);
+  }
+  if (env->ExceptionCheck()) { env->ExceptionClear(); done(); return out; }
+  jmethodID getIS = connCls ? env->GetMethodID(connCls, "getInputStream", "()Ljava/io/InputStream;") : nullptr;
+  jobject is = getIS ? env->CallObjectMethod(conn, getIS) : nullptr;
+  if (is) {
+    jclass isCls = env->FindClass("java/io/InputStream");
+    jmethodID readM = isCls ? env->GetMethodID(isCls, "read", "([B)I") : nullptr;
+    jbyteArray jbuf = env->NewByteArray(16384);
+    for (;;) {
+      jint n = readM ? env->CallIntMethod(is, readM, jbuf) : -1;
+      if (n <= 0 || env->ExceptionCheck()) { if (env->ExceptionCheck()) env->ExceptionClear(); break; }
+      std::string tmp((size_t)n, '\0');
+      env->GetByteArrayRegion(jbuf, 0, n, (jbyte *)&tmp[0]);
+      out += tmp;
+      if (out.size() > 4 * 1024 * 1024) break;
+    }
+  }
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  done();
+  return out;
+}
+
+
+namespace qqdes {
+static const int ENCRYPT = 1;
+static const int DECRYPT = 0;
+static const int SBOX[8][64] = {
+  {14,4,13,1,2,15,11,8,3,10,6,12,5,9,0,7,0,15,7,4,14,2,13,1,10,6,12,11,9,5,3,8,4,1,14,8,13,6,2,11,15,12,9,7,3,10,5,0,15,12,8,2,4,9,1,7,5,11,3,14,10,0,6,13},
+  {15,1,8,14,6,11,3,4,9,7,2,13,12,0,5,10,3,13,4,7,15,2,8,15,12,0,1,10,6,9,11,5,0,14,7,11,10,4,13,1,5,8,12,6,9,3,2,15,13,8,10,1,3,15,4,2,11,6,7,12,0,5,14,9},
+  {10,0,9,14,6,3,15,5,1,13,12,7,11,4,2,8,13,7,0,9,3,4,6,10,2,8,5,14,12,11,15,1,13,6,4,9,8,15,3,0,11,1,2,12,5,10,14,7,1,10,13,0,6,9,8,7,4,15,14,3,11,5,2,12},
+  {7,13,14,3,0,6,9,10,1,2,8,5,11,12,4,15,13,8,11,5,6,15,0,3,4,7,2,12,1,10,14,9,10,6,9,0,12,11,7,13,15,1,3,14,5,2,8,4,3,15,0,6,10,10,13,8,9,4,5,11,12,7,2,14},
+  {2,12,4,1,7,10,11,6,8,5,3,15,13,0,14,9,14,11,2,12,4,7,13,1,5,0,15,10,3,9,8,6,4,2,1,11,10,13,7,8,15,9,12,5,6,3,0,14,11,8,12,7,1,14,2,13,6,15,0,9,10,4,5,3},
+  {12,1,10,15,9,2,6,8,0,13,3,4,14,7,5,11,10,15,4,2,7,12,9,5,6,1,13,14,0,11,3,8,9,14,15,5,2,8,12,3,7,0,4,10,1,13,11,6,4,3,2,12,9,5,15,10,11,14,1,7,6,0,8,13},
+  {4,11,2,14,15,0,8,13,3,12,9,7,5,10,6,1,13,0,11,7,4,9,1,10,14,3,5,12,2,15,8,6,1,4,11,13,12,3,7,14,10,15,6,8,0,5,9,2,6,11,13,8,1,4,10,7,9,5,0,15,14,2,3,12},
+  {13,2,8,4,6,15,11,1,10,9,3,14,5,0,12,7,1,15,13,8,10,3,7,4,12,5,6,11,0,14,9,2,7,11,4,1,9,12,14,2,0,6,10,13,15,3,5,8,2,1,14,7,4,10,8,13,15,12,9,0,3,5,6,11},
+};
+static const int KEY_RND_SHIFT[16] = {
+  1,1,2,2,2,2,2,2,1,2,2,2,2,2,2,1
+};
+static const int KEY_PERM_C[28] = {
+  56,48,40,32,24,16,8,0,57,49,41,33,25,17,9,1,
+  58,50,42,34,26,18,10,2,59,51,43,35
+};
+static const int KEY_PERM_D[28] = {
+  62,54,46,38,30,22,14,6,61,53,45,37,29,21,13,5,
+  60,52,44,36,28,20,12,4,27,19,11,3
+};
+static const int KEY_COMPRESSION[48] = {
+  13,16,10,23,0,4,2,27,14,5,20,9,22,18,11,3,
+  25,7,15,6,26,19,12,1,40,51,30,36,46,54,29,39,
+  50,44,32,47,43,48,38,55,33,52,45,41,49,35,28,31
+};
+
+static inline uint32_t bitnum(const unsigned char *a, int b, int c) {
+  return (uint32_t)(((a[(b / 32) * 4 + 3 - (b % 32) / 8] >> (7 - b % 8)) & 1) << c);
+}
+static inline uint32_t bitnum_intr(uint32_t a, int b, int c) { return ((a >> (31 - b)) & 1u) << c; }
+static inline uint32_t bitnum_intl(uint32_t a, int b, int c) { return (((a << b) & 0x80000000u) >> c); }
+static inline int sbox_bit(int a) { return (a & 32) | ((a & 31) >> 1) | ((a & 1) << 4); }
+
+static void initial_permutation(const unsigned char *d, uint32_t &s0, uint32_t &s1) {
+  static const int A[32] = {57,49,41,33,25,17,9,1,59,51,43,35,27,19,11,3,
+                            61,53,45,37,29,21,13,5,63,55,47,39,31,23,15,7};
+  static const int B[32] = {56,48,40,32,24,16,8,0,58,50,42,34,26,18,10,2,
+                            60,52,44,36,28,20,12,4,62,54,46,38,30,22,14,6};
+  s0 = 0; s1 = 0;
+  for (int i = 0; i < 32; ++i) {
+    s0 |= bitnum(d, A[i], 31 - i);
+    s1 |= bitnum(d, B[i], 31 - i);
+  }
+}
+
+static void inverse_permutation(uint32_t s0, uint32_t s1, unsigned char *data) {
+  static const int R[8][8] = {
+    {7,6,5,4,3,2,1,0},  // 这里的排列按 LDDC 原实现手工展开，见下方逐字节计算
+  };
+  (void)R;
+  data[3] = (unsigned char)(bitnum_intr(s1, 7, 7) | bitnum_intr(s0, 7, 6) | bitnum_intr(s1, 15, 5) |
+               bitnum_intr(s0, 15, 4) | bitnum_intr(s1, 23, 3) | bitnum_intr(s0, 23, 2) |
+               bitnum_intr(s1, 31, 1) | bitnum_intr(s0, 31, 0));
+  data[2] = (unsigned char)(bitnum_intr(s1, 6, 7) | bitnum_intr(s0, 6, 6) | bitnum_intr(s1, 14, 5) |
+               bitnum_intr(s0, 14, 4) | bitnum_intr(s1, 22, 3) | bitnum_intr(s0, 22, 2) |
+               bitnum_intr(s1, 30, 1) | bitnum_intr(s0, 30, 0));
+  data[1] = (unsigned char)(bitnum_intr(s1, 5, 7) | bitnum_intr(s0, 5, 6) | bitnum_intr(s1, 13, 5) |
+               bitnum_intr(s0, 13, 4) | bitnum_intr(s1, 21, 3) | bitnum_intr(s0, 21, 2) |
+               bitnum_intr(s1, 29, 1) | bitnum_intr(s0, 29, 0));
+  data[0] = (unsigned char)(bitnum_intr(s1, 4, 7) | bitnum_intr(s0, 4, 6) | bitnum_intr(s1, 12, 5) |
+               bitnum_intr(s0, 12, 4) | bitnum_intr(s1, 20, 3) | bitnum_intr(s0, 20, 2) |
+               bitnum_intr(s1, 28, 1) | bitnum_intr(s0, 28, 0));
+  data[7] = (unsigned char)(bitnum_intr(s1, 3, 7) | bitnum_intr(s0, 3, 6) | bitnum_intr(s1, 11, 5) |
+               bitnum_intr(s0, 11, 4) | bitnum_intr(s1, 19, 3) | bitnum_intr(s0, 19, 2) |
+               bitnum_intr(s1, 27, 1) | bitnum_intr(s0, 27, 0));
+  data[6] = (unsigned char)(bitnum_intr(s1, 2, 7) | bitnum_intr(s0, 2, 6) | bitnum_intr(s1, 10, 5) |
+               bitnum_intr(s0, 10, 4) | bitnum_intr(s1, 18, 3) | bitnum_intr(s0, 18, 2) |
+               bitnum_intr(s1, 26, 1) | bitnum_intr(s0, 26, 0));
+  data[5] = (unsigned char)(bitnum_intr(s1, 1, 7) | bitnum_intr(s0, 1, 6) | bitnum_intr(s1, 9, 5) |
+               bitnum_intr(s0, 9, 4) | bitnum_intr(s1, 17, 3) | bitnum_intr(s0, 17, 2) |
+               bitnum_intr(s1, 25, 1) | bitnum_intr(s0, 25, 0));
+  data[4] = (unsigned char)(bitnum_intr(s1, 0, 7) | bitnum_intr(s0, 0, 6) | bitnum_intr(s1, 8, 5) |
+               bitnum_intr(s0, 8, 4) | bitnum_intr(s1, 16, 3) | bitnum_intr(s0, 16, 2) |
+               bitnum_intr(s1, 24, 1) | bitnum_intr(s0, 24, 0));
+}
+
+static uint32_t f(uint32_t state, const int *key) {
+  uint32_t t1 = bitnum_intl(state, 31, 0) | ((state & 0xf0000000u) >> 1) | bitnum_intl(state, 4, 5) |
+                bitnum_intl(state, 3, 6) | ((state & 0x0f000000u) >> 3) | bitnum_intl(state, 8, 11) |
+                bitnum_intl(state, 7, 12) | ((state & 0x00f00000u) >> 5) | bitnum_intl(state, 12, 17) |
+                bitnum_intl(state, 11, 18) | ((state & 0x000f0000u) >> 7) | bitnum_intl(state, 16, 23);
+  uint32_t t2 = bitnum_intl(state, 15, 0) | ((state & 0x0000f000u) << 15) | bitnum_intl(state, 20, 5) |
+                bitnum_intl(state, 19, 6) | ((state & 0x00000f00u) << 13) | bitnum_intl(state, 24, 11) |
+                bitnum_intl(state, 23, 12) | ((state & 0x000000f0u) << 11) | bitnum_intl(state, 28, 17) |
+                bitnum_intl(state, 27, 18) | ((state & 0x0000000fu) << 9) | bitnum_intl(state, 0, 23);
+  int ls[6];
+  ls[0] = (int)((t1 >> 24) & 0xff); ls[1] = (int)((t1 >> 16) & 0xff); ls[2] = (int)((t1 >> 8) & 0xff);
+  ls[3] = (int)((t2 >> 24) & 0xff); ls[4] = (int)((t2 >> 16) & 0xff); ls[5] = (int)((t2 >> 8) & 0xff);
+  for (int i = 0; i < 6; ++i) ls[i] ^= key[i];
+  uint32_t s = ((uint32_t)SBOX[0][sbox_bit(ls[0] >> 2)] << 28) |
+               ((uint32_t)SBOX[1][sbox_bit(((ls[0] & 0x03) << 4) | (ls[1] >> 4))] << 24) |
+               ((uint32_t)SBOX[2][sbox_bit(((ls[1] & 0x0f) << 2) | (ls[2] >> 6))] << 20) |
+               ((uint32_t)SBOX[3][sbox_bit(ls[2] & 0x3f)] << 16) |
+               ((uint32_t)SBOX[4][sbox_bit(ls[3] >> 2)] << 12) |
+               ((uint32_t)SBOX[5][sbox_bit(((ls[3] & 0x03) << 4) | (ls[4] >> 4))] << 8) |
+               ((uint32_t)SBOX[6][sbox_bit(((ls[4] & 0x0f) << 2) | (ls[5] >> 6))] << 4) |
+               (uint32_t)SBOX[7][sbox_bit(ls[5] & 0x3f)];
+  return bitnum_intl(s, 15, 0) | bitnum_intl(s, 6, 1) | bitnum_intl(s, 19, 2) |
+         bitnum_intl(s, 20, 3) | bitnum_intl(s, 28, 4) | bitnum_intl(s, 11, 5) |
+         bitnum_intl(s, 27, 6) | bitnum_intl(s, 16, 7) | bitnum_intl(s, 0, 8) |
+         bitnum_intl(s, 14, 9) | bitnum_intl(s, 22, 10) | bitnum_intl(s, 25, 11) |
+         bitnum_intl(s, 4, 12) | bitnum_intl(s, 17, 13) | bitnum_intl(s, 30, 14) |
+         bitnum_intl(s, 9, 15) | bitnum_intl(s, 1, 16) | bitnum_intl(s, 7, 17) |
+         bitnum_intl(s, 23, 18) | bitnum_intl(s, 13, 19) | bitnum_intl(s, 31, 20) |
+         bitnum_intl(s, 26, 21) | bitnum_intl(s, 2, 22) | bitnum_intl(s, 8, 23) |
+         bitnum_intl(s, 18, 24) | bitnum_intl(s, 12, 25) | bitnum_intl(s, 29, 26) |
+         bitnum_intl(s, 5, 27) | bitnum_intl(s, 21, 28) | bitnum_intl(s, 10, 29) |
+         bitnum_intl(s, 3, 30) | bitnum_intl(s, 24, 31);
+}
+
+static void crypt(const unsigned char *in, unsigned char *out, const int key[16][6]) {
+  uint32_t s0 = 0, s1 = 0;
+  initial_permutation(in, s0, s1);
+  for (int idx = 0; idx < 15; ++idx) {
+    uint32_t prev = s1;
+    s1 = f(s1, key[idx]) ^ s0;
+    s0 = prev;
+  }
+  s0 = f(s1, key[15]) ^ s0;
+  inverse_permutation(s0, s1, out);
+}
+
+static void key_schedule(const unsigned char *key8, int mode, int sched[16][6]) {
+  uint32_t c = 0, d = 0;
+  for (int i = 0; i < 28; ++i) {
+    c |= bitnum(key8, KEY_PERM_C[i], 31 - i);
+    d |= bitnum(key8, KEY_PERM_D[i], 31 - i);
+  }
+  for (int i = 0; i < 16; ++i) {
+    const int sh = KEY_RND_SHIFT[i];
+    c = ((c << sh) | (c >> (28 - sh))) & 0xfffffff0u;
+    d = ((d << sh) | (d >> (28 - sh))) & 0xfffffff0u;
+    const int togen = (mode == DECRYPT) ? (15 - i) : i;
+    for (int j = 0; j < 6; ++j) sched[togen][j] = 0;
+    for (int j = 0; j < 24; ++j) sched[togen][j / 8] |= (int)bitnum_intr(c, KEY_COMPRESSION[j], 7 - (j % 8));
+    for (int j = 24; j < 48; ++j) sched[togen][j / 8] |= (int)bitnum_intr(d, KEY_COMPRESSION[j] - 27, 7 - (j % 8));
+  }
+}
+
+static void tripledes_key_setup(const unsigned char *key24, bool decrypt, int out[3][16][6]) {
+  if (!decrypt) {
+    key_schedule(key24, ENCRYPT, out[0]);
+    key_schedule(key24 + 8, DECRYPT, out[1]);
+    key_schedule(key24 + 16, ENCRYPT, out[2]);
+  } else {
+    key_schedule(key24 + 16, DECRYPT, out[0]);
+    key_schedule(key24 + 8, ENCRYPT, out[1]);
+    key_schedule(key24, DECRYPT, out[2]);
+  }
+}
+
+static void tripledes_crypt(const unsigned char *in, unsigned char *out, const int sched[3][16][6]) {
+  unsigned char a[8], b[8];
+  memcpy(a, in, 8);
+  for (int i = 0; i < 3; ++i) {
+    crypt(a, b, sched[i]);
+    memcpy(a, b, 8);
+  }
+  memcpy(out, a, 8);
+}
+}  // namespace qqdes
+
+static std::string qrc_decrypt_hex(const std::string &hex) {
+  const unsigned char QRC_KEY[24] = {
+      '!', '@', '#', ')', '(', '*', '$', '%', '1', '2', '3', 'Z',
+      'X', 'C', '!', '@', '!', '@', '#', ')', '(', 'N', 'H', 'L'};
+  if (hex.size() < 16) return {};
+  std::string raw;
+  raw.resize(hex.size() / 2);
+  auto hv = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  for (size_t i = 0; i + 1 < hex.size(); i += 2) {
+    const int a = hv(hex[i]), b = hv(hex[i + 1]);
+    if (a < 0 || b < 0) return {};
+    raw[i / 2] = (char)((a << 4) | b);
+  }
+  int sched[3][16][6];
+  qqdes::tripledes_key_setup(QRC_KEY, true, sched);
+  std::string dec;
+  dec.resize(raw.size());
+  for (size_t i = 0; i + 7 < raw.size(); i += 8) {
+    qqdes::tripledes_crypt((const unsigned char *)raw.data() + i, (unsigned char *)&dec[i], sched);
+  }
+  std::string out;
+  z_stream zs{};
+  if (inflateInit(&zs) != Z_OK) return {};
+  zs.next_in = (Bytef *)dec.data();
+  zs.avail_in = (uInt)dec.size();
+  char buf[65536];
+  int rc = Z_OK;
+  while (rc == Z_OK) {
+    zs.next_out = (Bytef *)buf;
+    zs.avail_out = sizeof(buf);
+    rc = inflate(&zs, Z_NO_FLUSH);
+    const size_t got = sizeof(buf) - zs.avail_out;
+    if (got) out.append(buf, got);
+    if (out.size() > 2 * 1024 * 1024) break;
+  }
+  inflateEnd(&zs);
+  flog("qrc: des dec %zu bytes -> inflate %zu bytes (rc=%d)", dec.size(), out.size(), rc);
+  if (out.empty()) return {};
+  return out;
+}
+
+static std::string qq_comm_with_session() {
+  static std::mutex mu;
+  static std::string cached_comm;
+  std::lock_guard<std::mutex> lk(mu);
+  if (!cached_comm.empty()) return cached_comm;
+  const std::string base = "\"ct\":11,\"cv\":\"1003006\",\"v\":\"1003006\",\"os_ver\":\"15\","
+      "\"phonetype\":\"24122RKC7C\",\"rom\":\"Redmi/miro/miro:15/AE3A.240806.005/OS2.0.105.0.VOMCNXM:user/release-keys\","
+      "\"tmeAppID\":\"qqmusiclight\",\"nettype\":\"NETWORK_WIFI\",\"udid\":\"0\"";
+  const std::string body = "{\"comm\":{" + base + "},\"request\":{\"method\":\"GetSession\",\"module\":\"music.getSession.session\",\"param\":{\"caller\":0,\"uid\":\"0\",\"vkey\":0}}}";
+  const std::string js = http_post_json("https://u.y.qq.com/cgi-bin/musicu.fcg", body);
+  const long long uid = json_ll_field(js, "uid");
+  const std::string sid = json_str_field(js, "sid");
+  const std::string ip = json_str_field(js, "userip");
+  if (sid.empty()) { flog("qrc: session failed (%s)", js.substr(0, 120).c_str()); return {}; }
+  cached_comm = base + ",\"uid\":\"" + std::to_string(uid) + "\",\"sid\":\"" + sid + "\",\"userip\":\"" + ip + "\"";
+  flog("qrc: session ok uid=%lld sid=%s", uid, sid.substr(0, 6).c_str());
+  return cached_comm;
+}
+
+static std::string xml_unescape(const std::string &s) {
+  std::string o;
+  for (size_t i = 0; i < s.size();) {
+    if (s[i] == '&') {
+      auto sc = s.find(';', i);
+      if (sc != std::string::npos && sc - i <= 10) {
+        const std::string e = s.substr(i + 1, sc - i - 1);
+        if (e == "amp") { o += '&'; i = sc + 1; continue; }
+        if (e == "lt") { o += '<'; i = sc + 1; continue; }
+        if (e == "gt") { o += '>'; i = sc + 1; continue; }
+        if (e == "quot") { o += '"'; i = sc + 1; continue; }
+        if (e == "apos") { o += '\''; i = sc + 1; continue; }
+        if (!e.empty() && e[0] == '#') {
+          unsigned cp = 0;
+          if (e.size() > 2 && (e[1] == 'x' || e[1] == 'X')) cp = (unsigned)strtoul(e.c_str() + 2, nullptr, 16);
+          else cp = (unsigned)strtoul(e.c_str() + 1, nullptr, 10);
+          if (cp > 0 && cp < 0x80) { o += (char)cp; i = sc + 1; continue; }
+          if (cp >= 0x80 && cp <= 0x10FFFF) {
+            if (cp < 0x800) { o += (char)(0xC0 | (cp >> 6)); o += (char)(0x80 | (cp & 0x3F)); }
+            else if (cp < 0x10000) { o += (char)(0xE0 | (cp >> 12)); o += (char)(0x80 | ((cp >> 6) & 0x3F)); o += (char)(0x80 | (cp & 0x3F)); }
+            else { o += (char)(0xF0 | (cp >> 18)); o += (char)(0x80 | ((cp >> 12) & 0x3F)); o += (char)(0x80 | ((cp >> 6) & 0x3F)); o += (char)(0x80 | (cp & 0x3F)); }
+            i = sc + 1; continue;
+          }
+        }
+      }
+    }
+    o += s[i++];
+  }
+  return o;
+}
+
+static bool qq_credit_line(const std::string &ln) {
+  // 只过滤纯推广/版权声明类垃圾行；词/曲/编曲/制作人/SP/OP 等制作信息保留显示
+  static const char *bad[] = {"『听歌就在", "星曜计划", "TME享有", "本翻译作品", "未经许可", "不得翻唱",
+                              "酷狗音乐", "QQ音乐独家", "高品音质"};
+  for (auto b : bad) if (ln.find(b) != std::string::npos) return true;
+  return false;
+}
+
+static bool qrc_parse_content(const std::string &content, std::string &lrcOut,
+                              std::vector<int32_t> &cs, std::vector<int32_t> &cd,
+                              std::vector<YrcLineInfo> &li) {
+  lrcOut.clear(); cs.clear(); cd.clear(); li.clear();
+  size_t p = 0;
+  while (p <= content.size()) {
+    size_t nl = content.find('\n', p);
+    std::string ln = content.substr(p, (nl == std::string::npos) ? std::string::npos : nl - p);
+    p = (nl == std::string::npos) ? content.size() + 1 : nl + 1;
+    while (!ln.empty() && (ln.back() == '\r' || ln.back() == ' ')) ln.pop_back();
+    if (ln.size() < 4 || ln[0] != '[') continue;
+    auto rb = ln.find(']');
+    if (rb == std::string::npos || rb + 1 >= ln.size()) continue;
+    int st = 0, du = 0;
+    if (sscanf(ln.substr(1, rb - 1).c_str(), "%d,%d", &st, &du) != 2) continue;   // 跳过 [ti:...] 等标签
+    const std::string rest = ln.substr(rb + 1);
+    struct Qw { std::string t; int s; int d; };
+    std::vector<Qw> words;
+    std::string text;
+    size_t i = 0;
+    while (i < rest.size()) {
+      size_t q = i, found_q = std::string::npos, found_e = 0;
+      int ws = 0, wd = 0;
+      while ((q = rest.find('(', q)) != std::string::npos) {
+        size_t j = q + 1; bool d1 = false;
+        while (j < rest.size() && rest[j] >= '0' && rest[j] <= '9') { j++; d1 = true; }
+        if (d1 && j < rest.size() && rest[j] == ',') {
+          size_t k = j + 1; bool d2 = false;
+          while (k < rest.size() && rest[k] >= '0' && rest[k] <= '9') { k++; d2 = true; }
+          if (d2 && k < rest.size() && rest[k] == ')') {
+            ws = atoi(rest.c_str() + q + 1);
+            wd = atoi(rest.c_str() + j + 1);
+            found_q = q; found_e = k + 1; break;
+          }
+        }
+        q++;
+      }
+      if (found_q == std::string::npos) {
+        if (i < rest.size()) { std::string tail = rest.substr(i); if (!tail.empty()) { words.push_back({tail, st, 0}); text += tail; } }
+        break;
+      }
+      std::string wc = rest.substr(i, found_q - i);
+      if (!wc.empty()) { words.push_back({wc, ws, wd}); text += wc; }
+      i = found_e;
+    }
+    if (text.empty()) continue;
+    if (qq_credit_line(text)) continue;
+    char tb[40];
+    snprintf(tb, sizeof(tb), "[%02d:%02d.%03d]", st / 60000, (st / 1000) % 60, st % 1000);
+    lrcOut += tb; lrcOut += text; lrcOut += '\n';
+    const int off = (int)cs.size();
+    for (auto &w : words) {
+      int nch = 0;
+      for (unsigned char ch : w.t) if ((ch & 0xC0) != 0x80) nch++;
+      if (nch <= 0) continue;
+      const float per = (float)w.d / (float)nch;
+      for (int k = 0; k < nch && (int)cs.size() < kMaxYrcChars; ++k) {
+        cs.push_back(w.s + (int)(per * (float)k));
+        cd.push_back((int)per);
+      }
+    }
+    if ((int)cs.size() > off) li.push_back({st, off, (int)cs.size() - off});
+  }
+  return !cs.empty() && !lrcOut.empty();
+}
+
+static bool qq_qrc_fetch_lyric(const std::string &mid, long long songid, const std::string &title,
+                               const std::string &artist, const std::string &album, int dur_s, int session) {
+  if (songid <= 0 || title.empty()) return false;
+  const std::string comm = qq_comm_with_session();
+  if (comm.empty()) return false;
+  const std::string param =
+      "{\"albumName\":\"" + b64_encode(album) + "\",\"crypt\":1,\"ct\":19,\"cv\":2111,\"interval\":" +
+      std::to_string(dur_s) + ",\"lrc_t\":0,\"qrc\":1,\"qrc_t\":0,\"roma\":1,\"roma_t\":0,\"singerName\":\"" +
+      b64_encode(artist) + "\",\"songID\":" + std::to_string(songid) + ",\"songName\":\"" +
+      b64_encode(title) + "\",\"trans\":1,\"trans_t\":0,\"type\":0}";
+  const std::string body = "{\"comm\":{" + comm + "},\"request\":{\"method\":\"GetPlayLyricInfo\","
+                           "\"module\":\"music.musichallSong.PlayLyricInfo\",\"param\":" + param + "}}";
+  const std::string js = http_post_json("https://u.y.qq.com/cgi-bin/musicu.fcg", body);
+  const std::string hex = json_str_field(js, "lyric");
+  const long long qrc_t = json_ll_field(js, "qrc_t");
+  if (hex.empty() || qrc_t == 0) { flog("qrc: no qrc lyric (%s)", js.substr(0, 100).c_str()); return false; }
+  const std::string xml = qrc_decrypt_hex(hex);
+  if (xml.empty()) { flog("qrc: decrypt failed (%zu hex)", hex.size()); return false; }
+  auto lp = xml.find("LyricContent=\"");
+  if (lp == std::string::npos) { flog("qrc: no LyricContent"); return false; }
+  lp += 14;
+  auto le = xml.find("\"/>", lp);
+  if (le == std::string::npos) le = xml.find("\"", lp);
+  if (le == std::string::npos) return false;
+  const std::string content = xml_unescape(xml.substr(lp, le - lp));
+  std::string lrc; std::vector<int32_t> cs, cd; std::vector<YrcLineInfo> li;
+  if (!qrc_parse_content(content, lrc, cs, cd, li)) { flog("qrc: parse empty"); return false; }
+  if (session >= 0 && session != g_song_serial.load()) { flog("qrc: stale result dropped mid=%s", mid.c_str()); return false; }
+  parse_lrc_text(lrc);
+  krc_publish(cs, cd, li);
+  flog("local: qq qrc loaded mid=%s lines=%zu chars=%zu", mid.c_str(), li.size(), cs.size());
+  const long long trans_t = json_ll_field(js, "trans_t");
+  const std::string trhex = json_str_field(js, "trans");
+  if (!trhex.empty() && trans_t != 0) {
+    const std::string tr = qrc_decrypt_hex(trhex);
+    if (!tr.empty() && (session < 0 || session == g_song_serial.load())) parse_trans_text(tr);
+    flog("local: qq qrc trans %zu chars", tr.size());
+  }
+  return true;
+}
+
+// 用 YRC 逐字数据估算某句实际唱到多久（相对句首的毫秒）；找不到返回 -1
+static int yrc_line_span_for(int lineStart) {
+  if (g_yrc_ready.load() != 1) return -1;
+  int best = -1, bestDiff = 1000000;
+  for (int li = 0; li < g_yrc_lineCnt; ++li) {
+    const int dd = std::abs(g_yrc_li[li].lineStart - lineStart);
+    if (dd < bestDiff) { bestDiff = dd; best = li; }
+  }
+  if (best < 0 || bestDiff > 2500) return -1;
+  const int off = g_yrc_li[best].off, cnt = g_yrc_li[best].cnt;
+  if (cnt <= 0) return -1;
+  const int last = off + cnt - 1;
+  return g_yrc_cs[last] + g_yrc_cd[last] - g_yrc_li[best].lineStart;
+}
+
 bool kugou_try_krc(const std::string &title, const std::string &artist) {
   if (title.empty()) return false;
+  const int my_serial = g_song_serial.load();
+  auto stale = [&]() { return my_serial != g_song_serial.load(); };
   std::string q = url_encode(title + " " + artist);
   std::string js = jni_http_get("https://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword=" +
                                 q + "&duration=0&hash=");
@@ -5514,11 +6407,29 @@ bool kugou_try_krc(const std::string &title, const std::string &artist) {
     // 已有整行歌词时：逐字行数太少（残缺/用户上传版）就放弃，避免出现“部分逐字”更乱
     size_t lrcN = 0;
     { std::lock_guard<std::mutex> lk(g_lrc_mu); lrcN = g_lrc.size(); }
-    if (lrcN >= 10 && bestLi.size() * 100 < lrcN * 55) {
+    if (lrcN >= 10 && bestLi.size() * 100 < lrcN * 75) {
       flog("krc: incomplete (%zu/%zu lines) -> keep estimation", bestLi.size(), lrcN);
       return false;
     }
   }
+  {
+    // 行时间对齐校验：酷狗候选里常混着剪辑版/翻唱版的 KRC（比如《坠落》是 181s 剪辑版），
+    // 行数可能一样但时间轴完全不同；要求至少 60% 的行起点与当前歌词行在 ±1.5s 内对得上
+    std::lock_guard<std::mutex> lk(g_lrc_mu);
+    if (g_lrc.size() >= 8 && bestLi.size() >= 3) {
+      int matched = 0;
+      for (auto &li : bestLi) {
+        for (auto &ln : g_lrc) {
+          if (std::abs(li.lineStart - ln.ms) <= 1500) { ++matched; break; }
+        }
+      }
+      if (matched * 100 < (int)bestLi.size() * 60) {
+        flog("krc: timeline mismatch (%d/%zu aligned with lrc) -> ignore", matched, bestLi.size());
+        return false;
+      }
+    }
+  }
+  if (stale()) { flog("krc: stale result dropped (title=%s)", title.c_str()); return false; }
   krc_publish(bestCs, bestCd, bestLi);
   flog("krc: published %zu lines, %zu chars (title=%s)", bestLi.size(), bestCs.size(), title.c_str());
   // 网易云没有歌词时：用酷狗的行文本补歌词（文本 + 时间轴一次到位）
@@ -5679,37 +6590,160 @@ static void clear_lyrics_now() {
   g_lyric_blank.store(true);
 }
 
+
+// NCM 歌曲（已知网易云 id）如果只有普通 LRC、没有 YRC 逐字，就用 QQ QRC 试试（坠落、Letting Go 等）
+static bool qq_try_qrc_for_ncm(const std::string &title, const std::string &artist, int localDur, int session) {
+  if (title.empty()) return false;
+  auto norm = [](std::string s) {
+    std::string o;
+    for (unsigned char c : s) {
+      if (c < 0x80 && (c == ' ' || c == '(' || c == ')' || c == '-' || c == '.' || c == ',' ||
+                       c == '\'' || c == '"' || c == '!' || c == '?' || c == '&' || c == '/')) continue;
+      o.push_back((char)c);
+    }
+    return o;
+  };
+  auto strip_parens = [](std::string s) {
+    const char *pairs[4][2] = {{"(", ")"}, {"（", "）"}, {"[", "]"}, {"【", "】"}};
+    for (auto &pr : pairs) {
+      const std::string op = pr[0], cl = pr[1];
+      for (;;) {
+        auto a = s.find(op);
+        if (a == std::string::npos) break;
+        auto b = s.find(cl, a + op.size());
+        if (b == std::string::npos) break;
+        s.erase(a, b - a + cl.size());
+      }
+    }
+    return s;
+  };
+  auto has_variant = [](const std::string &s) {
+    static const char *kw[] = {"演唱会", "现场", "Live", "live", "LIVE", "DJ", "dj", "Remix", "remix",
+                               "伴奏", "纯音乐", "翻唱", "Cover", "cover", "加速", "慢速", "降调",
+                               "升调", "片段", "试听", "铃声", "演奏", "钢琴版", "吉他版"};
+    for (auto k : kw) if (s.find(k) != std::string::npos) return true;
+    return false;
+  };
+  std::string js = jni_http_get("https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w=" +
+                                url_encode(title + " " + artist) + "&format=json&p=1&n=8");
+  auto sp = js.find("\"song\"");
+  if (sp == std::string::npos) sp = 0;
+  auto lp = js.find("\"list\"", sp);
+  if (lp == std::string::npos) return false;
+  auto lb = js.find('[', lp);
+  if (lb == std::string::npos) return false;
+  std::string best_mid, best_name, best_artist, best_album;
+  long long best_songid = 0;
+  int best_dur = 0, best_score = -1;
+  bool have_lrc = false;
+  { std::lock_guard<std::mutex> lk(g_lrc_mu); have_lrc = !g_lrc.empty(); }
+  int depth = 1; bool in_str = false, esc = false; size_t obj_start = 0;
+  for (size_t i = lb + 1; i < js.size(); ++i) {
+    const char c = js[i];
+    if (in_str) {
+      if (esc) esc = false;
+      else if (c == '\\') esc = true;
+      else if (c == '"') in_str = false;
+      continue;
+    }
+    if (c == '"') { in_str = true; continue; }
+    if (c == '{') { if (depth == 1) obj_start = i; ++depth; }
+    else if (c == '[') ++depth;
+    else if (c == '}') {
+      if (depth == 2) {
+        const std::string obj = js.substr(obj_start, i - obj_start + 1);
+        const std::string mid = json_str_field(obj, "songmid");
+        const std::string name = json_str_field(obj, "songname");
+        std::string ar;
+        auto sp2 = obj.find("\"singer\"");
+        if (sp2 != std::string::npos) {
+          auto lb2 = obj.find('[', sp2);
+          if (lb2 != std::string::npos) {
+            size_t p = lb2;
+            for (;;) {
+              auto np = obj.find("\"name\":\"", p);
+              if (np == std::string::npos) break;
+              np += 8;
+              std::string raw_nm;
+              for (size_t k = np; k < obj.size(); ++k) {
+                if (obj[k] == '\\' && k + 1 < obj.size()) { raw_nm += obj[k]; raw_nm += obj[++k]; continue; }
+                if (obj[k] == '"') break;
+                raw_nm += obj[k];
+              }
+              const std::string nm = json_unescape(raw_nm);
+              if (!nm.empty()) { if (!ar.empty()) ar += "/"; ar += nm; }
+              p = np + raw_nm.size() + 1;
+            }
+          }
+        }
+        const long long sid = json_ll_field(obj, "songid");
+        const int dur_s = json_int_field(obj, "interval");
+        const std::string album = json_str_field(obj, "albumname");
+        if (!mid.empty() && !name.empty()) {
+          const std::string nt = norm(strip_parens(title)), nr = norm(strip_parens(name));
+          if (!nt.empty() && !nr.empty()) {
+            const bool title_exact = (nr == nt);
+            if (title_exact || nr.find(nt) != std::string::npos || nt.find(nr) != std::string::npos) {
+              int sc = title_exact ? 40 : 25;
+              const std::string na = norm(artist), car = norm(ar);
+              if (!na.empty() && !car.empty()) {
+                if (car.find(na) != std::string::npos || na.find(car) != std::string::npos) sc += 30;
+                else if (title_exact) sc -= 15;
+                else sc -= 1000;
+              }
+              if (has_variant(name) && !has_variant(title)) sc -= 60;
+              if (dur_s > 0 && localDur > 1000) {
+                const int diff = std::abs(dur_s * 1000 - localDur);
+                if (diff <= 3000) sc += 40;
+                else if (diff <= 8000) sc += 20;
+                else if (diff <= 15000) sc += 5;
+                else sc -= 30;
+                // 已有网易云歌词（同一首歌 id，更贴合本地时长）时，明显不同时长的 QQ 版本（如 284s vs 292s）不要覆盖
+                if (have_lrc && diff > 3000) {
+                  flog("qq(ncm): skip mid=%s dur diff %d ms (keep netease lrc)", mid.c_str(), diff);
+                  sc = -1000;
+                }
+              }
+              flog("qq(ncm): cand mid=%s name='%s' artist='%s' dur=%ds score=%d",
+                   mid.c_str(), name.c_str(), ar.c_str(), dur_s, sc);
+              if (sc > best_score) {
+                best_score = sc; best_mid = mid; best_songid = sid; best_name = name;
+                best_artist = ar; best_album = album; best_dur = dur_s;
+              }
+            }
+          }
+        }
+      }
+      --depth;
+    } else if (c == ']') {
+      --depth;
+      if (depth <= 0) break;
+    }
+  }
+  if (best_score < 50 || best_mid.empty()) return false;
+  if (qq_qrc_fetch_lyric(best_mid, best_songid, best_name, best_artist, best_album, best_dur, session)) {
+    flog("ncm: qq qrc chosen mid=%s score=%d", best_mid.c_str(), best_score);
+    return true;
+  }
+  return false;
+}
+
 void play_local_ncm(const std::string &path) {
   clear_lyrics_now();
   g_lyric_reset.store(true);
   g_song_serial.fetch_add(1);
+  const int my_serial = g_song_serial.load();
   g_audio_finished.store(false);
-  std::thread([path] {
+  std::thread([path, my_serial] {
+    auto stale = [&]() { return my_serial != g_song_serial.load(); };
     std::string out;
     std::string title, artist;
     long long mid = 0;
     if (!ncm_decrypt_file(path, &out, &title, &artist, &mid)) return;
+    if (stale()) { flog("ncm: stale decrypt dropped"); return; }
     g_local_audio_path = out;
     g_stream_mode.store(false);
-    if (mid > 0) {
-      std::string trans;
-      std::string lyr = g_online_lyrics.load() ? fetch_netease_lyric(mid, &trans) : std::string();
-      if (!lyr.empty()) parse_lrc_text(lyr);
-      if (!trans.empty()) parse_trans_text(trans);
-      flog("ncm: lyric by id=%lld", mid);
-      request_cover(mid);
-      if (g_online_lyrics.load() && g_yrc_ready.load() == 0) kugou_try_krc(title, artist);
-    } else if (!title.empty()) {
-      std::string q = url_encode(title + " " + artist);
-      std::string js = jni_http_get("https://music.163.com/api/search/get/web?s=" + q + "&type=1&offset=0&limit=1");
-      long long id = json_ll_field(js, "id");
-      if (id > 0) {
-        std::string trans;
-        std::string lyr = g_online_lyrics.load() ? fetch_netease_lyric(id, &trans) : std::string();
-        if (!lyr.empty()) parse_lrc_text(lyr);
-        if (!trans.empty()) parse_trans_text(trans);
-      }
-    }
+    // 先切歌开始播放：不等歌词的网络请求（上一首/下一首立刻生效）
     g_audio_started.store(false);
     g_paused.store(false);
     g_pos_ms.store(0);
@@ -5731,6 +6765,41 @@ void play_local_ncm(const std::string &path) {
       set_now_title(t);
     }
     flog("ncm: play %s", out.c_str());
+    // 歌词异步加载（不阻塞切歌）
+    if (mid > 0) {
+      std::string trans;
+      std::string lyr = g_online_lyrics.load() ? fetch_netease_lyric(mid, &trans, my_serial) : std::string();
+      if (stale()) { flog("ncm: stale lyric dropped id=%lld", mid); return; }
+      if (!lyr.empty() && g_yrc_ready.load() != 1) parse_lrc_text(lyr);   // YRC 已重建行时保留 YRC 行时间
+      if (!trans.empty()) parse_trans_text(trans);
+      flog("ncm: lyric by id=%lld", mid);
+      request_cover(mid);
+      if (g_online_lyrics.load() && !title.empty() && !stale()) {
+        // 即使网易云有 YRC 也试试 QQ 官方 QRC（逐字更准）；helper 只接受与本地时长差 <=3s 的 QQ 版本
+        const int ldur = local_audio_duration_ms(out);
+        qq_try_qrc_for_ncm(title, artist, ldur, my_serial);
+        if (stale()) return;
+      }
+      if (g_online_lyrics.load() && g_yrc_ready.load() == 0 && !stale()) kugou_try_krc(title, artist);
+    } else if (!title.empty()) {
+      std::string q = url_encode(title + " " + artist);
+      std::string js = jni_http_get("https://music.163.com/api/search/get?s=" + q + "&type=1&offset=0&limit=1");
+      if (stale()) return;
+      long long id = json_ll_field(js, "id");
+      if (id > 0) {
+        std::string trans;
+        std::string lyr = g_online_lyrics.load() ? fetch_netease_lyric(id, &trans, my_serial) : std::string();
+        if (stale()) { flog("ncm: stale title lyric dropped id=%lld", id); return; }
+        if (!lyr.empty() && g_yrc_ready.load() != 1) parse_lrc_text(lyr);   // YRC 已重建行时保留 YRC 行时间
+        if (!trans.empty()) parse_trans_text(trans);
+      }
+      if (g_online_lyrics.load() && !stale()) {
+        const int ldur = local_audio_duration_ms(out);
+        qq_try_qrc_for_ncm(title, artist, ldur, my_serial);
+        if (stale()) return;
+      }
+      if (g_online_lyrics.load() && g_yrc_ready.load() == 0 && !stale()) kugou_try_krc(title, artist);
+    }
   }).detach();
 }
 
@@ -5749,24 +6818,36 @@ struct LSlot {
 // 在两次采样之间按经过时间补齐，让文闪 / 逐字高亮按帧平滑推进。
 static int smooth_play_pos_ms() {
   const int raw = g_pos_ms.load();
-  static int last_raw = -1;
-  static long long last_change = 0;
-  static long long last_out = 0;
+  const long long samp = g_pos_sample_mono.load();
+  static bool init = false;
+  static double off = 0.0;          // 播放位置 - 墙上时钟(ms) 的平滑偏移
+  static bool prev_paused = false;
   const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::steady_clock::now().time_since_epoch()).count();
-  if (raw != last_raw || last_change == 0) {
-    last_raw = raw;
-    last_change = now;
-    last_out = raw;
-  } else {
-    long long elapsed = now - last_change;
-    if (elapsed < 0) elapsed = 0;
-    if (elapsed > 150) elapsed = 150;
-    const long long target = raw + (g_paused.load() ? 0 : elapsed);
-    if (target >= last_out) last_out = target;
-    else if (target < last_out - 40) last_out = target;   // 跳转/暂停回退时对齐
+  const bool paused = g_paused.load();
+  if (raw <= 0 || samp <= 0) { init = false; off = 0.0; prev_paused = paused; return raw > 0 ? raw : 0; }
+  if (paused) {
+    off = (double)raw - (double)now;
+    init = true; prev_paused = true;
+    return raw;
   }
-  return (int)last_out;
+  if (!init || prev_paused) {
+    init = true; prev_paused = false;
+    off = (double)raw - (double)samp;
+    const long long p = raw + (now - samp);
+    return (int)(p < 0 ? 0 : p);
+  }
+  // 每次采样后按墙钟外推：est = raw + (now - samp)；再用平滑偏移吸收采样抖动/音频延迟
+  const double est = (double)raw + (double)(now - samp);
+  const double target_off = est - (double)now;
+  double d = target_off - off;
+  if (std::fabs(d) > 500.0) off = target_off;        // seek / 切歌：直接对齐
+  else {
+    d = std::fmax(-30.0, std::fmin(30.0, d));
+    off += d * 0.35;                                  // 每帧最多修正 ~10ms，避免可见跳变
+  }
+  const long long out = (long long)((double)now + off);
+  return (int)(out < 0 ? 0 : out);
 }
 
 // 歌词逐字宽度估算（单位 em）：按字符实际宽窄区分，避免英文字母互相重叠
@@ -5799,6 +6880,7 @@ void draw_loop() {
   std::srand((unsigned)std::chrono::steady_clock::now().time_since_epoch().count());
   auto next_frame = std::chrono::steady_clock::now();
   while (g_running.load(std::memory_order_relaxed)) {
+    nm_progress_tick();
     if (!g_module_id.empty()) {
       auto s = pl::modmenu::getHudSurfaceSize();
       std::vector<pl::modmenu::DrawCommand> cmds;
@@ -5934,6 +7016,11 @@ void draw_loop() {
                 int est = (int)(chars_n * (size_t)g_pace_ms.load() + 250);
                 if (est < 1000) est = 1000;
                 if (est > 15000) est = 15000;
+                {
+                  // 有逐字数据时用真实的句尾时间，避免慢歌/长停顿句被平均语速误判而提前淡出
+                  const int sp = yrc_line_span_for(curMs);
+                  if (sp > 0 && sp + 500 > est) est = std::min(sp + 500, 15000);
+                }
                 cur.est_ms = est;
                 const int next_start = nextMs > 0 ? nextMs : cur.start_ms + est;
                 // 只有下一句离得非常远（真间奏）才提前清空，慢歌不误杀
@@ -6023,6 +7110,7 @@ void draw_loop() {
             if (allow_highlight) {
               // 分母取 min(下一句间隔, 估算演唱时长)：让高亮跟“唱”同步，
               // 而不是跟两句之间的间隔同步（间隔往往比唱得长/短）
+              // 没有逐字数据时：按本曲平均语速估算本句演唱时长，并用本句窗口封顶（短句长句速度一致）
               float d = (float)(slot.end_ms - slot.start_ms);
               if (slot.est_ms > 0 && (float)slot.est_ms < d) d = (float)slot.est_ms;
               hlDurMs = d > 1.0f ? d : 1.0f;
@@ -6367,14 +7455,19 @@ void draw_loop() {
           const int age = pos - cur.start_ms;
           // 提前出现的这段时间也要可见：淡入按“切句时刻”算，而不是按真实演唱起始
           const int age_vis = age + g_line_lead.load();
-          if (age_vis < 180) a_in = ease_out(std::fmax(0.0f, (float)age_vis / 180.0f));
+          const int lineDur = cur.end_ms - cur.start_ms;
+          const float shortK = (lineDur > 0 && lineDur < 1500) ? (float)lineDur / 1500.0f : 1.0f;
+          const int fadeInMs = std::max(60, (int)(180.0f * shortK));
+          if (age_vis < fadeInMs) a_in = ease_out(std::fmax(0.0f, (float)age_vis / (float)fadeInMs));
           const int tail = cur.end_ms - pos;
           {
             const int tf = kTailFade[lingerIdx];
-            if (tail < tf) a_in = std::fmax(0.0f, (float)tail / (float)tf);
+            const int useTf = (shortK < 1.0f) ? std::max(80, std::min(tf, lineDur / 4)) : tf;
+            if (tail < useTf) a_in = std::fmax(0.0f, (float)tail / (float)useTf);
           }
-          const float rise_cur = -0.28f * (1.0f - std::fmin(1.0f, (float)age_vis / 520.0f));
-          const float pop = 0.94f + 0.06f * std::fmin(1.0f, (float)age_vis / 520.0f);
+          const float animMs = std::max(200.0f, 520.0f * shortK);
+          const float rise_cur = -0.28f * (1.0f - std::fmin(1.0f, (float)age_vis / animMs));
+          const float pop = 0.94f + 0.06f * std::fmin(1.0f, (float)age_vis / animMs);
           bool show_cur = cur.active;
           float a_cur = a_in;
           // 没在播放（未开始/已暂停）时不显示歌词，避免进世界就出现上一首的词
@@ -6420,7 +7513,8 @@ void draw_loop() {
           }
           draw_flash(cmds, now_ms, s.width, s.height, g_in_world.load(), th_sung, th_glow);
           if (g_lyrics_on.load() && prev.active) {
-            const float t = (float)(pos - cur.start_ms) / 450.0f;
+            const float prevMs = (prev.end_ms - prev.start_ms < 1500) ? 800.0f : 450.0f;
+            const float t = (float)(pos - cur.start_ms) / prevMs;
             if (t < 1.0f) render_slot(prev, (1.0f - t) * 0.85f, 0.10f * t, 1.0f, false, true);
           }
 
@@ -6465,6 +7559,10 @@ void draw_loop() {
           curEstMs = chars_n * g_pace_ms.load() + 250;
           if (curEstMs < 1000) curEstMs = 1000;
           if (curEstMs > 15000) curEstMs = 15000;
+          {
+            const int sp = yrc_line_span_for(curStartMs);
+            if (sp > 0 && sp + 500 > curEstMs) curEstMs = std::min(sp + 500, 15000);
+          }
           const int nextStart = curNextMs > 0 ? curNextMs : curStartMs + curEstMs;
           curEndMs = (nextStart - curStartMs > curEstMs * 2) ? curStartMs + curEstMs : nextStart;
         }
@@ -6490,7 +7588,7 @@ void draw_loop() {
           }
           float cfrac = 0.0f;
           {
-            int span = (curNextMs > curStartMs) ? (curNextMs - curStartMs) : curEstMs;
+            int span = (curEndMs > curStartMs) ? (curEndMs - curStartMs) : curEstMs;
             if (curEstMs > 0 && curEstMs < span) span = curEstMs;
             if (span < 1) span = 1;
             cfrac = std::fmax(0.0f, std::fmin(1.0f, (float)(cpos - curStartMs) / (float)span));
